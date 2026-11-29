@@ -2,14 +2,12 @@ use std::collections::HashMap;
 
 use crate::core::config::ConnectionConfig;
 use crate::protocols::create_protocol;
-use tauri::command;
 
 use super::types::{ApiResponse, ConnectionInfo};
 use super::utils::{
     list_connection_configs, reload_connection_configs, with_connection_manager_mut,
 };
 
-#[command]
 pub async fn get_connections() -> ApiResponse<Vec<ConnectionInfo>> {
     match list_connection_configs() {
         Ok(configs) => {
@@ -21,7 +19,6 @@ pub async fn get_connections() -> ApiResponse<Vec<ConnectionInfo>> {
     }
 }
 
-#[command]
 pub async fn reload_connections() -> ApiResponse<Vec<ConnectionInfo>> {
     match reload_connection_configs() {
         Ok(configs) => {
@@ -33,7 +30,6 @@ pub async fn reload_connections() -> ApiResponse<Vec<ConnectionInfo>> {
     }
 }
 
-#[command]
 pub async fn add_connection(
     name: String,
     protocol_type: String,
@@ -52,7 +48,6 @@ pub async fn add_connection(
     }
 }
 
-#[command]
 pub async fn remove_connection(connection_id: String) -> ApiResponse<bool> {
     match with_connection_manager_mut(|manager| {
         manager
@@ -65,7 +60,6 @@ pub async fn remove_connection(connection_id: String) -> ApiResponse<bool> {
     }
 }
 
-#[command]
 pub async fn copy_connection(
     connection_id: String,
     new_name: String,
@@ -90,7 +84,6 @@ pub async fn copy_connection(
     }
 }
 
-#[command]
 pub async fn update_connection(
     connection_id: String,
     name: String,
@@ -111,7 +104,6 @@ pub async fn update_connection(
     }
 }
 
-#[command]
 pub async fn check_s3_bucket_exists(
     bucket: String,
     region: String,
@@ -147,7 +139,6 @@ pub async fn check_s3_bucket_exists(
     }
 }
 
-#[command]
 pub async fn create_s3_bucket(
     bucket: String,
     region: String,
@@ -176,7 +167,6 @@ pub async fn create_s3_bucket(
     }
 }
 
-#[command]
 pub async fn list_s3_buckets(
     region: String,
     endpoint: Option<String>,

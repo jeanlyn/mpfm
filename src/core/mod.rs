@@ -3,6 +3,7 @@ pub mod edit_session;
 pub mod editor_registry;
 pub mod error;
 pub mod file;
+pub mod paths;
 
 pub use config::{ConnectionConfig, ConnectionManager};
 pub use error::{Error, Result};

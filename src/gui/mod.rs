@@ -1,0 +1,488 @@
+pub mod actions;
+pub mod app_view;
+pub mod file_manager;
+pub mod i18n;
+pub mod menu_bar;
+pub mod models;
+pub mod preview;
+pub mod preview_modal;
+pub mod settings_dialog;
+pub mod sidebar;
+
+use std::future::Future;
+use std::sync::OnceLock;
+
+use gpui_kit::component::{Icon, Theme, ThemeMode, TitleBar};
+use gpui_kit::*;
+use log::{error, info};
+
+use crate::commands::config::{load_app_settings_sync, AppSettings};
+use crate::core::paths::migrate_legacy_tauri_data;
+
+use self::actions::*;
+use self::app_view::MpfmApp;
+use self::i18n::{Lang, Strings};
+use self::menu_bar::{
+    init_system_tray, install_app_menus, sync_menus_and_tray, MenuBarSnapshot, MpfmTrayHandle,
+};
+
+static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// 获取全局共享的 Tokio 多线程运行时（OpenDAL / reqwest / tokio::process 必须运行在 Tokio 上下文中）
+pub fn tokio_runtime() -> &'static tokio::runtime::Runtime {
+    TOKIO_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("mpfm-tokio")
+            .build()
+            .expect("failed to initialize Tokio runtime")
+    })
+}
+
+/// 在 Tokio 运行时上执行异步 Future，并通过 `async_channel` 桥接回 GPUI 协程
+pub fn spawn_tokio<F, T>(future: F) -> async_channel::Receiver<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    tokio_runtime().spawn(async move {
+        let result = future.await;
+        let _ = tx.send(result).await;
+    });
+    rx
+}
+
+/// 从 `gpui-kit-assets::AllAssets` 加载 Lucide SVG 图标的便捷构造器
+pub fn lucide(name: &'static str) -> Icon {
+    Icon::empty().path(format!("icons/{}.svg", name))
+}
+
+/// 全局保存主窗口句柄和根视图实体，方便 macOS 菜单栏 / Tray 随时唤起或派发命令
+#[derive(Default)]
+pub struct MainWindowState {
+    pub window: Option<AnyWindowHandle>,
+    pub app_entity: Option<Entity<MpfmApp>>,
+    pub close_to_menu_bar: bool,
+    pub quitting: bool,
+}
+
+impl Global for MainWindowState {}
+
+pub fn apply_theme_mode(mode: &str, window: Option<&mut Window>, cx: &mut App) {
+    match mode {
+        "light" => Theme::change(ThemeMode::Light, window, cx),
+        "dark" => Theme::change(ThemeMode::Dark, window, cx),
+        _ => Theme::sync_system_appearance(window, cx),
+    }
+}
+
+pub fn run_desktop_app() {
+    // 1. 启动前执行旧版 Tauri (`com.mpfm.app`) 数据无损迁移
+    let migration = migrate_legacy_tauri_data();
+    if !migration.already_migrated
+        && (!migration.migrated_files.is_empty() || !migration.migrated_sessions.is_empty())
+    {
+        info!(
+            "已完成旧版数据迁移: 文件={:?}, 编辑会话={:?}",
+            migration.migrated_files, migration.migrated_sessions
+        );
+    }
+
+    // 预热 Tokio 运行时
+    let _ = tokio_runtime();
+
+    let initial_settings = load_app_settings_sync();
+
+    let app = gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .with_quit_mode(QuitMode::Explicit);
+
+    // macOS 点击 Dock 图标时若主窗口已隐藏/关闭，自动重新展示
+    app.on_reopen(|cx| {
+        let _ = open_or_show_main_window(cx, None);
+    });
+
+    app.run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+
+        let lang = Lang::from_code(&initial_settings.language);
+        apply_theme_mode(&initial_settings.theme_mode, None, cx);
+
+        cx.set_global(MainWindowState {
+            window: None,
+            app_entity: None,
+            close_to_menu_bar: initial_settings.close_to_menu_bar,
+            quitting: false,
+        });
+
+        cx.set_global(MenuBarSnapshot {
+            lang,
+            theme_mode: initial_settings.theme_mode.clone(),
+            close_to_menu_bar: initial_settings.close_to_menu_bar,
+            ..Default::default()
+        });
+
+        register_keybindings(cx);
+        register_global_actions(cx);
+        install_app_menus(cx);
+        init_system_tray(cx);
+
+        if let Err(err) = open_or_show_main_window(cx, Some(initial_settings.clone())) {
+            error!("打开主窗口失败: {}", err);
+            cx.quit();
+            return;
+        }
+
+        cx.activate(true);
+    });
+}
+
+fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-n", NewConnection, None),
+        KeyBinding::new("cmd-r", ReloadConnections, Some("Sidebar")),
+        KeyBinding::new("cmd-r", RefreshFiles, None),
+        KeyBinding::new("cmd-u", UploadSingleFile, None),
+        KeyBinding::new("cmd-shift-n", CreateDirectory, None),
+        KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new("cmd-w", CloseActiveTab, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-up", NavigateUp, None),
+        KeyBinding::new("cmd-shift-h", NavigateRoot, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+    ]);
+}
+
+pub fn open_or_show_main_window(
+    cx: &mut App,
+    initial_settings: Option<AppSettings>,
+) -> gpui_kit::Result<()> {
+    if let Some(handle) = cx
+        .try_global::<MainWindowState>()
+        .and_then(|state| state.window)
+    {
+        let alive = cx
+            .update_window(handle, |_, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+            })
+            .is_ok();
+        if alive {
+            return Ok(());
+        }
+    }
+
+    let settings = initial_settings.unwrap_or_else(load_app_settings_sync);
+    let lang = Lang::from_code(&settings.language);
+    let window_title = Strings(lang).app_title().to_string();
+
+    let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
+    let mut options = TitleBar::window_options();
+    options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options.window_min_size = Some(size(px(860.0), px(600.0)));
+    if let Some(tb) = options.titlebar.as_mut() {
+        tb.title = Some(window_title.clone().into());
+    }
+
+    let (window_handle, app_entity) = gpui_kit::open_window(options, cx, |window, cx| {
+        window.set_window_title(&window_title);
+        apply_theme_mode(&settings.theme_mode, Some(window), cx);
+
+        // 关闭主窗口时：如果开启了“驻留菜单栏”，则隐藏应用而不是直接退出
+        window.on_window_should_close(cx, |_window, cx| {
+            let state = cx.try_global::<MainWindowState>();
+            let quitting = state.map(|s| s.quitting).unwrap_or(false);
+            let close_to_menu_bar = state.map(|s| s.close_to_menu_bar).unwrap_or(false);
+            if !quitting && close_to_menu_bar {
+                #[cfg(target_os = "macos")]
+                {
+                    cx.hide();
+                    return false;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return true;
+                }
+            }
+            if !quitting {
+                // 未开启驻留菜单栏时，关闭主窗口即退出应用
+                if let Some(tray) = cx.try_global::<MpfmTrayHandle>().map(|h| h.0.clone()) {
+                    let _ = tray.close(cx);
+                }
+                cx.quit();
+            }
+            true
+        });
+
+        cx.new(|cx| MpfmApp::new(settings, window, cx))
+    })?;
+
+    cx.update_global::<MainWindowState, _>(|state, _| {
+        state.window = Some(window_handle);
+        state.app_entity = Some(app_entity);
+    });
+
+    cx.activate(true);
+    Ok(())
+}
+
+fn dispatch_to_app(
+    cx: &mut App,
+    show_window: bool,
+    f: impl FnOnce(&mut MpfmApp, &mut Window, &mut Context<MpfmApp>),
+) {
+    if show_window {
+        let _ = open_or_show_main_window(cx, None);
+    }
+    let Some((handle, entity)) = cx
+        .try_global::<MainWindowState>()
+        .and_then(|state| state.window.zip(state.app_entity.clone()))
+    else {
+        return;
+    };
+    let _ = cx.update_window(handle, |_, window, cx| {
+        entity.update(cx, |app, cx| f(app, window, cx));
+    });
+}
+
+fn register_global_actions(cx: &mut App) {
+    cx.on_action(|_: &QuitApp, cx| {
+        cx.update_global::<MainWindowState, _>(|state, _| {
+            state.quitting = true;
+        });
+        if let Some(tray) = cx.try_global::<MpfmTrayHandle>().map(|h| h.0.clone()) {
+            let _ = tray.close(cx);
+        }
+        cx.quit();
+    });
+
+    cx.on_action(|_: &ShowMainWindow, cx| {
+        let _ = open_or_show_main_window(cx, None);
+    });
+
+    cx.on_action(|_: &AboutApp, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.open_about_dialog(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &OpenSettings, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.open_settings_dialog(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleSidebar, cx| {
+        dispatch_to_app(cx, false, |app, _window, cx| {
+            app.toggle_sidebar(cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleCloseToMenuBar, cx| {
+        let new_val = !cx
+            .try_global::<MainWindowState>()
+            .map(|s| s.close_to_menu_bar)
+            .unwrap_or(true);
+        cx.update_global::<MainWindowState, _>(|state, _| {
+            state.close_to_menu_bar = new_val;
+        });
+        dispatch_to_app(cx, false, |app, _window, cx| {
+            app.set_close_to_menu_bar(new_val, cx);
+        });
+        cx.update_global::<MenuBarSnapshot, _>(|snap, _| {
+            snap.close_to_menu_bar = new_val;
+        });
+        sync_menus_and_tray(cx);
+    });
+
+    cx.on_action(|_: &NewConnection, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.open_add_connection_dialog(None, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ReloadConnections, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.reload_connections_async(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ImportConnections, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.open_import_connections_dialog(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ExportConnections, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.confirm_and_export_all_connections(window, cx);
+        });
+    });
+
+    cx.on_action(|action: &OpenConnectionAction, cx| {
+        let conn_id = action.connection_id.clone();
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.select_or_open_connection(&conn_id, window, cx);
+        });
+    });
+
+    cx.on_action(|action: &FinishEditSessionAction, cx| {
+        let session_id = action.session_id.clone();
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.finish_edit_session_by_id(session_id, "normal".to_string(), None, window, cx);
+        });
+    });
+
+    cx.on_action(|action: &ReopenEditSessionAction, cx| {
+        let session_id = action.session_id.clone();
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.reopen_edit_session_by_id(session_id, None, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &UploadSingleFile, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.trigger_upload_single_file(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &UploadBatchFiles, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.trigger_upload_batch_files(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &UploadFolder, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.trigger_upload_folder(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &CreateDirectory, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.open_create_directory_dialog(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &RefreshFiles, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.refresh_active_tab(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &NavigateUp, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.navigate_active_tab_up(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &NavigateRoot, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.navigate_active_tab_to("/".to_string(), window, cx);
+        });
+    });
+
+    cx.on_action(|_: &FocusSearch, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.focus_search_input(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &CopyCurrentPath, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.copy_active_path(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &CloseActiveTab, cx| {
+        dispatch_to_app(cx, false, |app, _window, cx| {
+            app.close_active_tab(cx);
+        });
+    });
+
+    cx.on_action(|_: &CloseOtherTabs, cx| {
+        dispatch_to_app(cx, false, |app, _window, cx| {
+            app.close_other_tabs(cx);
+        });
+    });
+
+    cx.on_action(|_: &CloseAllTabs, cx| {
+        dispatch_to_app(cx, false, |app, _window, cx| {
+            app.close_all_tabs(cx);
+        });
+    });
+
+    cx.on_action(|_: &CancelActiveTransfer, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.cancel_active_transfer(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ExportDiagnostics, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.export_diagnostics_flow(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &CopyDiagnostics, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.copy_diagnostics_flow(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &OpenLogsFolder, cx| {
+        if let Some(dir) = crate::utils::logger::log_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            cx.reveal_path(&dir);
+        }
+    });
+
+    cx.on_action(|_: &SetLanguageZh, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.set_language(Lang::Zh, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &SetLanguageEn, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.set_language(Lang::En, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &SetThemeSystem, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.set_theme_mode("system", window, cx);
+        });
+    });
+
+    cx.on_action(|_: &SetThemeLight, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.set_theme_mode("light", window, cx);
+        });
+    });
+
+    cx.on_action(|_: &SetThemeDark, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.set_theme_mode("dark", window, cx);
+        });
+    });
+
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        if let Some(handle) = cx.try_global::<MainWindowState>().and_then(|s| s.window) {
+            let _ = cx.update_window(handle, |_, window, _| {
+                window.minimize_window();
+            });
+        }
+    });
+
+    cx.on_action(|_: &ZoomWindow, cx| {
+        if let Some(handle) = cx.try_global::<MainWindowState>().and_then(|s| s.window) {
+            let _ = cx.update_window(handle, |_, window, _| {
+                window.zoom_window();
+            });
+        }
+    });
+}

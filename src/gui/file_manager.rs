@@ -1,0 +1,3125 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::commands::editor::{self, EditSessionStatus};
+use crate::commands::file::{self, UploadProgressPayload};
+
+use super::app_view::MpfmApp;
+use super::i18n::{Lang, Strings};
+use super::models::*;
+use super::sidebar::protocol_icon_and_color;
+use super::{lucide, spawn_tokio};
+
+#[derive(Clone)]
+struct RemoteFileDragPreview {
+    name: String,
+    is_dir: bool,
+}
+
+impl Render for RemoteFileDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.primary)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(theme.foreground)
+            .child(lucide(if self.is_dir { "folder" } else { "file" }).xsmall())
+            .child(self.name.clone())
+    }
+}
+
+impl MpfmApp {
+    pub fn render_main_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let s = Strings(self.lang);
+
+        if self.tabs.is_empty() {
+            return div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .p_8()
+                .child(lucide("hard-drive").large().text_color(theme.primary))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(s.welcome_title()),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_sm()
+                        .text_center()
+                        .text_color(theme.muted_foreground)
+                        .child(s.welcome_subtitle()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .mt_2()
+                        .child(
+                            Button::new("welcome-add-conn")
+                                .primary()
+                                .icon(lucide("plus"))
+                                .label(s.add_connection())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_connection_dialog(None, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("welcome-import-conn")
+                                .icon(lucide("upload"))
+                                .label(s.import_connections())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_import_connections_dialog(window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let active_tab = self.active_tab().cloned();
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(self.render_tab_bar(cx))
+            .when_some(active_tab, |el, tab| {
+                el.child(self.render_file_manager_panel(tab, window, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let entity = cx.entity().clone();
+        let lang = self.lang;
+
+        div()
+            .h(px(36.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .px_2()
+            .gap_1()
+            .bg(theme.tab_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
+                let conn = self.connection_by_id(&tab.connection_id);
+                let active = self.active_tab_id.as_deref() == Some(tab.connection_id.as_str());
+                let title = match conn {
+                    Some(c) if c.protocol_type == "s3" => {
+                        let bucket = c.config.get("bucket").map(String::as_str).unwrap_or("");
+                        if bucket.is_empty() {
+                            format!("{} (S3)", c.name)
+                        } else {
+                            format!("{} · {}", c.name, bucket)
+                        }
+                    }
+                    Some(c) => format!("{} ({})", c.name, c.protocol_type.to_uppercase()),
+                    None => tab.connection_id.clone(),
+                };
+                let (icon_name, icon_color) = conn
+                    .map(|c| protocol_icon_and_color(&c.protocol_type, theme))
+                    .unwrap_or(("globe", theme.muted_foreground));
+
+                let cid_click = tab.connection_id.clone();
+                let cid_close = tab.connection_id.clone();
+                let cid_drop = tab.connection_id.clone();
+                let cid_ctx = tab.connection_id.clone();
+                let ent = entity.clone();
+
+                div()
+                    .id(("file-tab", idx))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(28.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.tab_active
+                    } else {
+                        theme.transparent
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.border
+                    } else {
+                        theme.transparent
+                    })
+                    .hover(|st| {
+                        st.bg(if active {
+                            theme.tab_active
+                        } else {
+                            theme.list_hover
+                        })
+                    })
+                    .drag_over::<DragRemoteFilePayload>(|st, _, _, cx| {
+                        st.bg(cx.theme().primary.opacity(0.2))
+                            .border_color(cx.theme().primary)
+                    })
+                    .on_drop::<DragRemoteFilePayload>(cx.listener(
+                        move |this, payload: &DragRemoteFilePayload, window, cx| {
+                            this.handle_cross_connection_drop(
+                                payload.clone(),
+                                cid_drop.clone(),
+                                window,
+                                cx,
+                            );
+                        },
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_tab(&cid_click, window, cx);
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        let st = Strings(lang);
+                        let ent1 = ent.clone();
+                        let ent2 = ent.clone();
+                        let ent3 = ent.clone();
+                        let id1 = cid_ctx.clone();
+                        let id2 = cid_ctx.clone();
+                        menu.item(
+                            PopupMenuItem::new(st.pick("关闭标签页", "Close Tab")).on_click(
+                                move |_, _, cx| {
+                                    ent1.update(cx, |app, cx| app.close_tab(&id1, cx));
+                                },
+                            ),
+                        )
+                        .item(
+                            PopupMenuItem::new(st.pick("关闭其他标签页", "Close Other Tabs"))
+                                .on_click(move |_, _, cx| {
+                                    ent2.update(cx, |app, cx| {
+                                        app.tabs.retain(|t| t.connection_id == id2);
+                                        app.active_tab_id = Some(id2.clone());
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(st.pick("关闭全部标签页", "Close All Tabs"))
+                                .on_click(move |_, _, cx| {
+                                    ent3.update(cx, |app, cx| app.close_all_tabs(cx));
+                                }),
+                        )
+                    })
+                    .child(lucide(icon_name).xsmall().text_color(icon_color))
+                    .child(
+                        div()
+                            .max_w(px(180.0))
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.tab_active_foreground
+                            } else {
+                                theme.tab_foreground
+                            })
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        Button::new(("tab-close-btn", idx))
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("x"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_tab(&cid_close, cx);
+                            })),
+                    )
+            }))
+    }
+
+    fn render_file_manager_panel(
+        &self,
+        tab: FileTabState,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let s = Strings(self.lang);
+        let at_root = tab.current_path == "/" || tab.current_path.is_empty();
+        let hidden_sessions = tab.hidden_active_sessions();
+        let selected_count = tab.selected_paths.len();
+
+        let (sel_files_cnt, sel_dirs_cnt, sel_total_bytes) = tab
+            .files
+            .iter()
+            .filter(|f| tab.selected_paths.contains(&f.path))
+            .fold((0usize, 0usize, 0u64), |(fc, dc, bytes), f| {
+                if f.is_dir {
+                    (fc, dc + 1, bytes)
+                } else {
+                    (fc + 1, dc, bytes + f.size.unwrap_or(0))
+                }
+            });
+
+        let all_selected = !tab.files.is_empty()
+            && tab
+                .files
+                .iter()
+                .all(|f| tab.selected_paths.contains(&f.path));
+        let some_selected = selected_count > 0 && !all_selected;
+
+        let conn_id_drop = tab.connection_id.clone();
+
+        div()
+            .id("file-manager-drop-zone")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .drag_over::<ExternalPaths>(|st, _, _, cx| {
+                st.bg(cx.theme().primary.opacity(0.08))
+                    .border_2()
+                    .border_color(cx.theme().primary)
+            })
+            .on_drop::<ExternalPaths>(cx.listener(
+                move |this, external: &ExternalPaths, window, cx| {
+                    let paths: Vec<PathBuf> = external.paths().to_vec();
+                    this.handle_external_os_drop(conn_id_drop.clone(), paths, window, cx);
+                },
+            ))
+            // 1. 工具栏
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("fm-root-btn")
+                                    .small()
+                                    .icon(lucide("house"))
+                                    .tooltip(s.root_dir())
+                                    .disabled(at_root)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_active_tab_to("/".to_string(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fm-up-btn")
+                                    .small()
+                                    .icon(lucide("arrow-up"))
+                                    .tooltip(s.parent_dir())
+                                    .disabled(at_root)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_active_tab_up(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fm-refresh-btn")
+                                    .small()
+                                    .icon(lucide("refresh-cw"))
+                                    .tooltip(s.refresh())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_active_tab(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().max_w(px(360.0)).child(
+                            Input::new(&self.search_input)
+                                .small()
+                                .cleanable(true)
+                                .prefix(
+                                    lucide("search").xsmall().text_color(theme.muted_foreground),
+                                ),
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("fm-mkdir-btn")
+                                    .small()
+                                    .icon(lucide("folder-plus"))
+                                    .label(s.create_folder())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_create_directory_dialog(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fm-upload-file-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(lucide("upload"))
+                                    .label(s.upload_file())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_upload_single_file(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fm-batch-upload-btn")
+                                    .small()
+                                    .label(s.batch_upload())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_upload_batch_files(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fm-upload-dir-btn")
+                                    .small()
+                                    .label(s.upload_folder())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_upload_folder(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // 2. 面包屑 / 行内路径编辑栏
+            .child(self.render_breadcrumb_bar(&tab, cx))
+            // 3. 恢复的外部编辑会话横幅（未在当前页展示的会话）
+            .when(!hidden_sessions.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .bg(theme.warning.opacity(0.12))
+                        .border_b_1()
+                        .border_color(theme.warning.opacity(0.35))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.warning)
+                                .child(s.pick(
+                                    "检测到未完成的外部编辑会话：",
+                                    "Recovered active external edit sessions:",
+                                )),
+                        )
+                        .children(hidden_sessions.into_iter().enumerate().map(|(i, sess)| {
+                            let sid1 = sess.session_id.clone();
+                            let sid2 = sess.session_id.clone();
+                            let sid3 = sess.session_id.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(theme.foreground).child(format!(
+                                    "{} ({}) · {}",
+                                    sess.remote_path,
+                                    sess.editor_name,
+                                    if sess.dirty {
+                                        s.pick("已修改", "Modified")
+                                    } else {
+                                        s.pick("编辑中", "Editing")
+                                    }
+                                )))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(("rec-reopen", i))
+                                                .xsmall()
+                                                .label(s.reopen_edit())
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.reopen_edit_session_by_id(
+                                                            sid1.clone(),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("rec-finish", i))
+                                                .primary()
+                                                .xsmall()
+                                                .label(s.finish_edit())
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.finish_edit_session_by_id(
+                                                            sid2.clone(),
+                                                            "normal".to_string(),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("rec-abandon", i))
+                                                .danger()
+                                                .xsmall()
+                                                .label(s.abandon_edit())
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.confirm_abandon_edit_session(
+                                                            sid3.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
+                                )
+                        })),
+                )
+            })
+            // 4. 批量选择操作条
+            .when(selected_count > 0, |el| {
+                let summary = match self.lang {
+                    Lang::Zh => format!(
+                        "已选择 {} 个文件、{} 个文件夹（已知大小 {}）",
+                        sel_files_cnt,
+                        sel_dirs_cnt,
+                        format_bytes(sel_total_bytes)
+                    ),
+                    Lang::En => format!(
+                        "Selected {} file(s), {} folder(s) ({})",
+                        sel_files_cnt,
+                        sel_dirs_cnt,
+                        format_bytes(sel_total_bytes)
+                    ),
+                };
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .bg(theme.primary.opacity(0.08))
+                        .border_b_1()
+                        .border_color(theme.primary.opacity(0.25))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(theme.foreground).child(summary))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("batch-select-all")
+                                        .xsmall()
+                                        .label(s.pick("全选当前页", "Select All"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_select_all_active_tab(true, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("batch-deselect-all")
+                                        .xsmall()
+                                        .label(s.pick("取消全选", "Clear"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_select_all_active_tab(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("batch-download-zip")
+                                        .primary()
+                                        .xsmall()
+                                        .icon(lucide("archive"))
+                                        .label(s.batch_download())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_batch_download_zip(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // 5. 文件表头
+            .child(
+                div()
+                    .h(px(32.0))
+                    .px_3()
+                    .bg(theme.table_head)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.table_head_foreground)
+                    .child(
+                        div().w(px(32.0)).child(
+                            Checkbox::new("fm-select-all-cb")
+                                .checked(all_selected)
+                                .indeterminate(some_selected)
+                                .on_change(cx.listener(move |this, val, _, cx| {
+                                    this.toggle_select_all_active_tab(*val, cx);
+                                })),
+                        ),
+                    )
+                    .child(div().flex_1().min_w(px(180.0)).child(s.name()))
+                    .child(div().w(px(100.0)).text_right().pr_3().child(s.size()))
+                    .child(div().w(px(140.0)).child(s.modified()))
+                    .child(div().w(px(270.0)).text_right().child(s.actions())),
+            )
+            // 6. 文件列表内容区
+            .child(self.render_file_rows(&tab, cx))
+            // 7. 智能分页栏（>100 项或搜索模式显示）
+            .when(
+                tab.pagination_mode == PaginationMode::Paginated || tab.is_searching,
+                |el| el.child(self.render_pagination_bar(&tab, cx)),
+            )
+    }
+
+    fn render_breadcrumb_bar(
+        &self,
+        tab: &FileTabState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let s = Strings(self.lang);
+
+        if tab.path_editing {
+            return div()
+                .h(px(34.0))
+                .px_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.muted.opacity(0.35))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(Input::new(&self.path_input).xsmall()))
+                .child(
+                    Button::new("path-edit-go")
+                        .primary()
+                        .xsmall()
+                        .label(s.pick("跳转", "Go"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let val = this.path_input.read(cx).value().to_string();
+                            this.commit_inline_path_edit(val, window, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let segments: Vec<(String, String)> = {
+            let mut out = Vec::new();
+            let mut acc = String::new();
+            for part in tab.current_path.split('/').filter(|p| !p.is_empty()) {
+                acc.push('/');
+                acc.push_str(part);
+                out.push((part.to_string(), acc.clone()));
+            }
+            out
+        };
+
+        div()
+            .id("breadcrumb-bar")
+            .h(px(34.0))
+            .px_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.muted.opacity(0.3))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Button::new("bc-root").ghost().xsmall().label("/").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.navigate_active_tab_to("/".to_string(), window, cx);
+                        }),
+                    ))
+                    .children(
+                        segments
+                            .into_iter()
+                            .enumerate()
+                            .flat_map(|(i, (label, path))| {
+                                let sep = div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("/");
+                                let btn = Button::new(("bc-seg", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.navigate_active_tab_to(path.clone(), window, cx);
+                                    }));
+                                vec![sep.into_any_element(), btn.into_any_element()]
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(tab.is_searching, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.primary)
+                                .mr_2()
+                                .child(format!(
+                                    "{}: \"{}\"",
+                                    s.pick("搜索", "Search"),
+                                    tab.search_query
+                                )),
+                        )
+                    })
+                    .child(
+                        Button::new("bc-edit-path")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("pencil"))
+                            .tooltip(s.pick("手动输入路径", "Edit Path"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_inline_path_edit(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("bc-copy-path")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("copy"))
+                            .tooltip(s.pick("复制路径", "Copy Path"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.copy_active_path(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_file_rows(&self, tab: &FileTabState, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let s = Strings(self.lang);
+
+        if tab.loading {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(s.pick("正在加载目录内容...", "Loading directory..."))
+                .into_any_element();
+        }
+
+        if let Some(err) = &tab.error {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .child(lucide("triangle-alert").large().text_color(theme.danger))
+                .child(
+                    div()
+                        .max_w(px(500.0))
+                        .text_sm()
+                        .text_center()
+                        .text_color(theme.danger)
+                        .child(err.clone()),
+                )
+                .child(
+                    Button::new("fm-retry-btn")
+                        .small()
+                        .icon(lucide("refresh-cw"))
+                        .label(s.pick("重试", "Retry"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.refresh_active_tab(window, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+
+        if tab.files.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(
+                    lucide("folder-open")
+                        .large()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(s.empty_dir())
+                .child(div().text_xs().child(s.pick(
+                    "支持将本地文件或文件夹直接拖拽至此区域上传",
+                    "Drag and drop local files or folders here to upload",
+                )))
+                .into_any_element();
+        }
+
+        let conn_id = tab.connection_id.clone();
+        let current_path = tab.current_path.clone();
+        let conn_protocol = self
+            .connection_by_id(&conn_id)
+            .map(|c| c.protocol_type.clone())
+            .unwrap_or_default();
+        let other_connections: Vec<(String, String)> = self
+            .connections
+            .iter()
+            .filter(|c| c.id != conn_id)
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+        let editors = self.configured_editors.clone();
+        let entity = cx.entity().clone();
+        let lang = self.lang;
+
+        div()
+            .id("fm-file-list-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .children(tab.files.iter().enumerate().map(|(idx, file)| {
+                let checked = tab.selected_paths.contains(&file.path);
+                let is_self_dir = is_self_referential_dir_entry(file, &current_path);
+                let active_sess = tab.active_session_for_path(&file.path).cloned();
+                let editable = !file.is_dir && is_text_editable(&file.name);
+                let previewable = !file.is_dir && is_previewable(&file.name);
+
+                let file_path = file.path.clone();
+                let file_name = file.name.clone();
+                let is_dir = file.is_dir;
+                let file_size = file.size;
+
+                let drag_payload = DragRemoteFilePayload {
+                    source_connection_id: conn_id.clone(),
+                    source_path: file_path.clone(),
+                    file_name: file_name.clone(),
+                    is_dir,
+                };
+
+                let row_bg = if checked {
+                    theme.table_active
+                } else if idx % 2 == 1 {
+                    theme.table_even
+                } else {
+                    theme.table
+                };
+
+                let ent_ctx = entity.clone();
+                let cid_ctx = conn_id.clone();
+                let fp_ctx = file_path.clone();
+                let fn_ctx = file_name.clone();
+                let proto_ctx = conn_protocol.clone();
+                let editors_ctx = editors.clone();
+                let others_ctx = other_connections.clone();
+                let sess_ctx = active_sess.clone();
+
+                div()
+                    .id(("fm-row", idx))
+                    .h(px(36.0))
+                    .px_3()
+                    .bg(row_bg)
+                    .border_b_1()
+                    .border_color(theme.table_row_border)
+                    .flex()
+                    .items_center()
+                    .hover(|st| st.bg(theme.table_hover))
+                    .on_drag(drag_payload, |payload, _, _, cx| {
+                        cx.new(|_| RemoteFileDragPreview {
+                            name: payload.file_name.clone(),
+                            is_dir: payload.is_dir,
+                        })
+                    })
+                    .on_click(cx.listener({
+                        let fp = file_path.clone();
+                        move |this, ev: &ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 && is_dir && !is_self_dir {
+                                this.navigate_active_tab_to(normalize_remote_path(&fp), window, cx);
+                            }
+                        }
+                    }))
+                    .context_menu(move |mut menu, window, cx| {
+                        let st = Strings(lang);
+                        if !is_dir && previewable {
+                            let ent = ent_ctx.clone();
+                            let cid = cid_ctx.clone();
+                            let fp = fp_ctx.clone();
+                            let f_name = fn_ctx.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(st.preview())
+                                    .icon(lucide("eye"))
+                                    .on_click(move |_, window, cx| {
+                                        ent.update(cx, |app, cx| {
+                                            app.open_file_preview(
+                                                cid.clone(),
+                                                fp.clone(),
+                                                f_name.clone(),
+                                                file_size,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                        }
+                        if !is_dir {
+                            let ent = ent_ctx.clone();
+                            let cid = cid_ctx.clone();
+                            let fp = fp_ctx.clone();
+                            let f_name = fn_ctx.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(st.download())
+                                    .icon(lucide("download"))
+                                    .on_click(move |_, window, cx| {
+                                        ent.update(cx, |app, cx| {
+                                            app.trigger_download_file(
+                                                cid.clone(),
+                                                fp.clone(),
+                                                f_name.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                            // 复制 CLI / curl 下载命令子菜单
+                            let ent_b = ent_ctx.clone();
+                            let ent_p = ent_ctx.clone();
+                            let ent_c = ent_ctx.clone();
+                            let cid_b = cid_ctx.clone();
+                            let cid_p = cid_ctx.clone();
+                            let cid_c = cid_ctx.clone();
+                            let fp_b = fp_ctx.clone();
+                            let fp_p = fp_ctx.clone();
+                            let fp_c = fp_ctx.clone();
+                            let allow_curl = proto_ctx != "fs";
+                            menu = menu.submenu(
+                                st.pick("复制下载命令", "Copy Download Command"),
+                                window,
+                                cx,
+                                move |sub, _, _| {
+                                    let mut sub = sub
+                                        .item(
+                                            PopupMenuItem::new(st.copy_cli_bash())
+                                                .icon(lucide("terminal"))
+                                                .on_click({
+                                                    let ent = ent_b.clone();
+                                                    let cid = cid_b.clone();
+                                                    let fp = fp_b.clone();
+                                                    move |_, window, cx| {
+                                                        ent.update(cx, |app, cx| {
+                                                            app.copy_cli_download_command(
+                                                                cid.clone(),
+                                                                fp.clone(),
+                                                                "bash",
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(st.copy_cli_powershell())
+                                                .icon(lucide("terminal"))
+                                                .on_click({
+                                                    let ent = ent_p.clone();
+                                                    let cid = cid_p.clone();
+                                                    let fp = fp_p.clone();
+                                                    move |_, window, cx| {
+                                                        ent.update(cx, |app, cx| {
+                                                            app.copy_cli_download_command(
+                                                                cid.clone(),
+                                                                fp.clone(),
+                                                                "powershell",
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        );
+                                    if allow_curl {
+                                        sub = sub.item(
+                                            PopupMenuItem::new(st.copy_curl())
+                                                .icon(lucide("terminal"))
+                                                .on_click({
+                                                    let ent = ent_c.clone();
+                                                    let cid = cid_c.clone();
+                                                    let fp = fp_c.clone();
+                                                    move |_, window, cx| {
+                                                        ent.update(cx, |app, cx| {
+                                                            app.copy_curl_download_command(
+                                                                cid.clone(),
+                                                                fp.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        );
+                                    }
+                                    sub
+                                },
+                            );
+                        }
+                        // 使用指定编辑器打开 / 会话操作
+                        if editable && !editors_ctx.is_empty() {
+                            let ed_list = editors_ctx.clone();
+                            let ent_e = ent_ctx.clone();
+                            let cid_e = cid_ctx.clone();
+                            let fp_e = fp_ctx.clone();
+                            let sess_e = sess_ctx.clone();
+                            menu = menu.submenu(
+                                st.pick("用编辑器打开", "Open with Editor"),
+                                window,
+                                cx,
+                                move |mut sub, _, _| {
+                                    for ed in &ed_list {
+                                        let ent = ent_e.clone();
+                                        let cid = cid_e.clone();
+                                        let fp = fp_e.clone();
+                                        let ed_id = ed.id.clone();
+                                        let sess = sess_e.clone();
+                                        sub =
+                                            sub.item(PopupMenuItem::new(ed.name.clone()).on_click(
+                                                move |_, window, cx| {
+                                                    ent.update(cx, |app, cx| {
+                                                        if let Some(s_rec) = sess.clone() {
+                                                            app.reopen_edit_session_by_id(
+                                                                s_rec.session_id,
+                                                                Some(ed_id.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            app.start_edit_session_flow(
+                                                                cid.clone(),
+                                                                fp.clone(),
+                                                                Some(ed_id.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            ));
+                                    }
+                                    sub
+                                },
+                            );
+                        }
+                        if let Some(sess) = sess_ctx.clone() {
+                            let sid_r = sess.session_id.clone();
+                            let sid_a = sess.session_id.clone();
+                            let ent_r = ent_ctx.clone();
+                            let ent_a = ent_ctx.clone();
+                            menu = menu
+                                .item(PopupMenuItem::new(st.reopen_edit()).on_click(
+                                    move |_, window, cx| {
+                                        ent_r.update(cx, |app, cx| {
+                                            app.reopen_edit_session_by_id(
+                                                sid_r.clone(),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new(st.abandon_edit()).on_click(
+                                    move |_, window, cx| {
+                                        ent_a.update(cx, |app, cx| {
+                                            app.confirm_abandon_edit_session(
+                                                sid_a.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ));
+                        }
+                        // 复制到其他连接子菜单
+                        if !others_ctx.is_empty() && !is_self_dir {
+                            let targets = others_ctx.clone();
+                            let ent_t = ent_ctx.clone();
+                            let src_cid = cid_ctx.clone();
+                            let src_fp = fp_ctx.clone();
+                            let src_fn = fn_ctx.clone();
+                            menu = menu.submenu(
+                                st.copy_to_connection(),
+                                window,
+                                cx,
+                                move |mut sub, _, _| {
+                                    for (target_id, target_name) in &targets {
+                                        let ent = ent_t.clone();
+                                        let tid = target_id.clone();
+                                        let payload = DragRemoteFilePayload {
+                                            source_connection_id: src_cid.clone(),
+                                            source_path: src_fp.clone(),
+                                            file_name: src_fn.clone(),
+                                            is_dir,
+                                        };
+                                        sub = sub.item(
+                                            PopupMenuItem::new(target_name.clone()).on_click(
+                                                move |_, window, cx| {
+                                                    ent.update(cx, |app, cx| {
+                                                        app.handle_cross_connection_drop(
+                                                            payload.clone(),
+                                                            tid.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    sub
+                                },
+                            );
+                        }
+                        if !is_self_dir {
+                            let ent_d = ent_ctx.clone();
+                            let cid_d = cid_ctx.clone();
+                            let fp_d = fp_ctx.clone();
+                            let fn_d = fn_ctx.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new(st.delete())
+                                    .icon(lucide("trash"))
+                                    .on_click(move |_, window, cx| {
+                                        ent_d.update(cx, |app, cx| {
+                                            app.confirm_delete_remote_file(
+                                                cid_d.clone(),
+                                                fp_d.clone(),
+                                                fn_d.clone(),
+                                                is_dir,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+                    .child(
+                        div().w(px(32.0)).child(
+                            Checkbox::new(("fm-row-cb", idx))
+                                .checked(checked)
+                                .on_change(cx.listener({
+                                    let fp = file_path.clone();
+                                    move |this, val, _, cx| {
+                                        this.set_row_selected(&fp, *val, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pr_2()
+                            .cursor_pointer()
+                            .child(
+                                lucide("grip-vertical")
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground.opacity(0.6)),
+                            )
+                            .child(
+                                lucide(if is_dir {
+                                    "folder"
+                                } else {
+                                    file_icon_name(&file_name)
+                                })
+                                .small()
+                                .text_color(if is_dir {
+                                    theme.warning
+                                } else {
+                                    theme.muted_foreground
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(file_name.clone()),
+                            )
+                            .when(active_sess.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded_sm()
+                                        .bg(theme.warning.opacity(0.18))
+                                        .text_color(theme.warning)
+                                        .text_xs()
+                                        .child(s.pick("编辑中", "Editing")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.0))
+                            .text_right()
+                            .pr_3()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if is_dir {
+                                "-".to_string()
+                            } else {
+                                file_size
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| "-".to_string())
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(140.0))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format_modified_time(file.modified.as_deref())),
+                    )
+                    .child(
+                        div()
+                            .w(px(270.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .when_some(active_sess.clone(), |el, sess| {
+                                let sid = sess.session_id.clone();
+                                el.child(
+                                    Button::new(("row-finish-edit", idx))
+                                        .primary()
+                                        .xsmall()
+                                        .label(s.finish_edit())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.finish_edit_session_by_id(
+                                                sid.clone(),
+                                                "normal".to_string(),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(editable && active_sess.is_none(), |el| {
+                                let cid = conn_id.clone();
+                                let fp = file_path.clone();
+                                el.child(
+                                    Button::new(("row-edit", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("pencil"))
+                                        .label(s.edit())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_edit_session_flow(
+                                                cid.clone(),
+                                                fp.clone(),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(previewable, |el| {
+                                let cid = conn_id.clone();
+                                let fp = file_path.clone();
+                                let fname = file_name.clone();
+                                el.child(
+                                    Button::new(("row-preview", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("eye"))
+                                        .tooltip(s.preview())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_file_preview(
+                                                cid.clone(),
+                                                fp.clone(),
+                                                fname.clone(),
+                                                file_size,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(!is_dir, |el| {
+                                let cid = conn_id.clone();
+                                let fp = file_path.clone();
+                                let fname = file_name.clone();
+                                el.child(
+                                    Button::new(("row-dl", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("download"))
+                                        .tooltip(s.download())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.trigger_download_file(
+                                                cid.clone(),
+                                                fp.clone(),
+                                                fname.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(("row-del", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(is_self_dir)
+                                    .icon(lucide("trash").text_color(theme.danger))
+                                    .tooltip(s.delete())
+                                    .on_click(cx.listener({
+                                        let cid = conn_id.clone();
+                                        let fp = file_path.clone();
+                                        let fname = file_name.clone();
+                                        move |this, _, window, cx| {
+                                            this.confirm_delete_remote_file(
+                                                cid.clone(),
+                                                fp.clone(),
+                                                fname.clone(),
+                                                is_dir,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn render_pagination_bar(
+        &self,
+        tab: &FileTabState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let s = Strings(self.lang);
+        let total_pages = tab.total.div_ceil(tab.page_size).max(1);
+        let current_page = tab.page;
+        let has_prev = current_page > 0;
+        let has_next = current_page + 1 < total_pages;
+
+        div()
+            .h(px(36.0))
+            .px_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(match self.lang {
+                Lang::Zh => format!(
+                    "第 {} / {} 页 · 共 {} 项",
+                    current_page + 1,
+                    total_pages,
+                    tab.total
+                ),
+                Lang::En => format!(
+                    "Page {} of {} · {} total",
+                    current_page + 1,
+                    total_pages,
+                    tab.total
+                ),
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children([25usize, 50, 100, 200].into_iter().map(|sz| {
+                        let active = tab.page_size == sz;
+                        Button::new(("page-sz", sz))
+                            .xsmall()
+                            .with_variant(if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .label(format!("{}/p", sz))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.change_active_tab_page_size(sz, window, cx);
+                            }))
+                    }))
+                    .child(
+                        Button::new("page-prev")
+                            .xsmall()
+                            .disabled(!has_prev)
+                            .label(s.pick("上一页", "Prev"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if current_page > 0 {
+                                    this.goto_active_tab_page(current_page - 1, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("page-next")
+                            .xsmall()
+                            .disabled(!has_next)
+                            .label(s.pick("下一页", "Next"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.goto_active_tab_page(current_page + 1, window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    // ==================== Tab & Navigation Logic ====================
+
+    pub fn select_or_open_connection(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.iter().any(|t| t.connection_id == connection_id) {
+            self.activate_tab(connection_id, window, cx);
+            return;
+        }
+        let mut tab = FileTabState::new(connection_id.to_string());
+        tab.active_sessions = self
+            .all_active_sessions
+            .iter()
+            .filter(|s| s.connection_id == connection_id)
+            .cloned()
+            .collect();
+        self.tabs.push(tab);
+        self.active_tab_id = Some(connection_id.to_string());
+        self.last_paths
+            .entry(connection_id.to_string())
+            .or_insert_with(|| "/".to_string());
+        self.search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+
+        self.load_tab_files(connection_id.to_string(), "/".to_string(), 0, window, cx);
+        self.refresh_edit_sessions_async(Some(connection_id.to_string()), window, cx);
+    }
+
+    pub fn activate_tab(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_tab_id = Some(connection_id.to_string());
+        let query = self
+            .active_tab()
+            .map(|t| t.search_query.clone())
+            .unwrap_or_default();
+        self.search_input
+            .update(cx, |s, cx| s.set_value(query, window, cx));
+        cx.notify();
+    }
+
+    pub fn close_tab(&mut self, connection_id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .tabs
+            .iter()
+            .position(|t| t.connection_id == connection_id)
+        {
+            self.tabs.remove(pos);
+            if self.active_tab_id.as_deref() == Some(connection_id) {
+                self.active_tab_id = self
+                    .tabs
+                    .get(pos)
+                    .or_else(|| self.tabs.last())
+                    .map(|t| t.connection_id.clone());
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_tab_id.clone() {
+            self.close_tab(&id, cx);
+        }
+    }
+
+    pub fn close_other_tabs(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_tab_id.clone() {
+            self.tabs.retain(|t| t.connection_id == id);
+            cx.notify();
+        }
+    }
+
+    pub fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.tabs.clear();
+        self.active_tab_id = None;
+        cx.notify();
+    }
+
+    pub fn refresh_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        if tab.is_searching {
+            self.run_search_async(
+                tab.connection_id,
+                tab.current_path,
+                tab.search_query,
+                tab.page,
+                tab.page_size,
+                window,
+                cx,
+            );
+        } else {
+            self.load_tab_files(tab.connection_id, tab.current_path, tab.page, window, cx);
+        }
+    }
+
+    pub fn navigate_active_tab_to(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cid) = self.active_tab_id.clone() else {
+            return;
+        };
+        let norm = normalize_remote_path(&path);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.connection_id == cid) {
+            tab.current_path = norm.clone();
+            tab.page = 0;
+            tab.is_searching = false;
+            tab.search_query.clear();
+            tab.selected_paths.clear();
+            tab.path_editing = false;
+        }
+        self.last_paths.insert(cid.clone(), norm.clone());
+        self.search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.load_tab_files(cid, norm, 0, window, cx);
+    }
+
+    pub fn navigate_active_tab_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cur) = self.active_tab().map(|t| t.current_path.clone()) else {
+            return;
+        };
+        let parent = parent_remote_path(&cur);
+        self.navigate_active_tab_to(parent, window, cx);
+    }
+
+    fn start_inline_path_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cur) = self.active_tab().map(|t| t.current_path.clone()) else {
+            return;
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            tab.path_editing = true;
+        }
+        self.path_input.update(cx, |s, cx| {
+            s.set_value(cur, window, cx);
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn commit_inline_path_edit(
+        &mut self,
+        raw: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw.trim();
+        if trimmed
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            Self::notify_warning(
+                Strings(self.lang).pick("路径包含非法字符", "Path contains invalid characters"),
+                window,
+                cx,
+            );
+            return;
+        }
+        let target = normalize_remote_path(trimmed);
+        self.navigate_active_tab_to(target, window, cx);
+    }
+
+    pub fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    pub fn copy_active_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_tab().map(|t| t.current_path.clone()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(path));
+            Self::notify_success(
+                Strings(self.lang).pick("已复制当前路径", "Current path copied"),
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub fn submit_search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            self.clear_search(window, cx);
+            return;
+        }
+        let Some((cid, path, page_size)) = self
+            .active_tab()
+            .map(|t| (t.connection_id.clone(), t.current_path.clone(), t.page_size))
+        else {
+            return;
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            tab.is_searching = true;
+            tab.search_query = q.clone();
+            tab.page = 0;
+            tab.selected_paths.clear();
+        }
+        self.run_search_async(cid, path, q, 0, page_size, window, cx);
+    }
+
+    pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cid, path)) = self
+            .active_tab()
+            .map(|t| (t.connection_id.clone(), t.current_path.clone()))
+        else {
+            return;
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            tab.is_searching = false;
+            tab.search_query.clear();
+            tab.page = 0;
+        }
+        self.load_tab_files(cid, path, 0, window, cx);
+    }
+
+    fn goto_active_tab_page(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        if tab.is_searching {
+            self.run_search_async(
+                tab.connection_id,
+                tab.current_path,
+                tab.search_query,
+                page,
+                tab.page_size,
+                window,
+                cx,
+            );
+        } else {
+            self.load_tab_files(tab.connection_id, tab.current_path, page, window, cx);
+        }
+    }
+
+    fn change_active_tab_page_size(
+        &mut self,
+        page_size: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.page_size = page_size;
+            tab.page = 0;
+        }
+        self.refresh_active_tab(window, cx);
+    }
+
+    /// 智能分页加载逻辑：先查第一页，若 total <= 100 则切换为 All 模式并加载全量
+    pub fn load_tab_files(
+        &mut self,
+        connection_id: String,
+        path: String,
+        page: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page_size = self
+            .tabs
+            .iter()
+            .find(|t| t.connection_id == connection_id)
+            .map(|t| t.page_size)
+            .unwrap_or(50);
+
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.connection_id == connection_id)
+        {
+            tab.loading = true;
+            tab.error = None;
+            tab.current_path = path.clone();
+            tab.page = page;
+        }
+        cx.notify();
+
+        let cid = connection_id.clone();
+        let p = path.clone();
+        let rx = spawn_tokio(async move {
+            let first = file::list_files_paginated(cid.clone(), p.clone(), page, page_size).await;
+            if !first.success {
+                return Err(first
+                    .error
+                    .unwrap_or_else(|| "加载文件列表失败".to_string()));
+            }
+            let Some(paginated) = first.data else {
+                return Ok((Vec::new(), 0, PaginationMode::All));
+            };
+            if paginated.total <= PAGINATION_MODE_THRESHOLD && page == 0 {
+                if paginated.total <= page_size {
+                    return Ok((paginated.files, paginated.total, PaginationMode::All));
+                }
+                let all = file::list_files(cid, p).await;
+                if all.success {
+                    let files = all.data.unwrap_or_default();
+                    let total = files.len();
+                    return Ok((files, total, PaginationMode::All));
+                }
+            }
+            Ok((paginated.files, paginated.total, PaginationMode::Paginated))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    if let Some(tab) = app
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.connection_id == connection_id)
+                    {
+                        tab.loading = false;
+                        match result {
+                            Ok((files, total, mode)) => {
+                                tab.files = files;
+                                tab.total = total;
+                                tab.pagination_mode = mode;
+                                tab.error = None;
+                            }
+                            Err(err) => {
+                                tab.error = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_search_async(
+        &mut self,
+        connection_id: String,
+        path: String,
+        query: String,
+        page: usize,
+        page_size: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.connection_id == connection_id)
+        {
+            tab.loading = true;
+            tab.error = None;
+            tab.page = page;
+        }
+        cx.notify();
+
+        let cid = connection_id.clone();
+        let rx =
+            spawn_tokio(async move { file::search_files(cid, path, query, page, page_size).await });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx.recv().await {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    if let Some(tab) = app
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.connection_id == connection_id)
+                    {
+                        tab.loading = false;
+                        if let Some(data) = resp.data {
+                            tab.files = data.files;
+                            tab.total = data.total;
+                            tab.pagination_mode = PaginationMode::Paginated;
+                            tab.error = None;
+                        } else {
+                            tab.error = resp.error;
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_row_selected(&mut self, path: &str, selected: bool, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            if selected {
+                tab.selected_paths.insert(path.to_string());
+            } else {
+                tab.selected_paths.remove(path);
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_select_all_active_tab(&mut self, select: bool, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            if select {
+                tab.selected_paths = tab.files.iter().map(|f| f.path.clone()).collect();
+            } else {
+                tab.selected_paths.clear();
+            }
+            cx.notify();
+        }
+    }
+
+    // ==================== Create Directory & Delete ====================
+
+    pub fn open_create_directory_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cid, cur_path)) = self
+            .active_tab()
+            .map(|t| (t.connection_id.clone(), t.current_path.clone()))
+        else {
+            return;
+        };
+        let lang = self.lang;
+        let s = Strings(lang);
+        let dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(s.pick("输入文件夹名称", "Enter folder name"))
+        });
+        let entity = cx.entity().clone();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let st = Strings(lang);
+            let inp = dir_input.clone();
+            let ent = entity.clone();
+            let cid = cid.clone();
+            let base = cur_path.clone();
+
+            dialog
+                .title(st.create_folder())
+                .w(px(400.0))
+                .child(Input::new(&dir_input).small())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("mkdir-cancel")
+                                .small()
+                                .label(st.cancel())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("mkdir-ok")
+                                .primary()
+                                .small()
+                                .label(st.confirm())
+                                .on_click(move |_, window, cx| {
+                                    let name = inp.read(cx).value().trim().to_string();
+                                    if name.is_empty() {
+                                        return;
+                                    }
+                                    window.close_dialog(cx);
+                                    let full = join_remote_path(&base, &name);
+                                    let rx = spawn_tokio({
+                                        let cid = cid.clone();
+                                        async move { file::create_directory(cid, full).await }
+                                    });
+                                    let ent = ent.clone();
+                                    window
+                                        .spawn(cx, async move |cx| {
+                                            if let Ok(resp) = rx.recv().await {
+                                                let _ = cx.update(|window, cx| {
+                                                    ent.update(cx, |app, cx| {
+                                                        if resp.success {
+                                                            Self::notify_success(
+                                                                Strings(app.lang).pick(
+                                                                    "文件夹创建成功",
+                                                                    "Folder created",
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            app.refresh_active_tab(window, cx);
+                                                        } else if let Some(err) = resp.error {
+                                                            Self::notify_error(err, window, cx);
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn confirm_delete_remote_file(
+        &mut self,
+        connection_id: String,
+        path: String,
+        name: String,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang;
+        let entity = cx.entity().clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let st = Strings(lang);
+            let ent = entity.clone();
+            let cid = connection_id.clone();
+            let p = path.clone();
+            alert
+                .confirm()
+                .title(st.delete())
+                .description(match lang {
+                    Lang::Zh => {
+                        if is_dir {
+                            format!("确定要删除文件夹 \"{}\" 及其全部内容吗？", name)
+                        } else {
+                            format!("确定要删除文件 \"{}\" 吗？", name)
+                        }
+                    }
+                    Lang::En => {
+                        if is_dir {
+                            format!("Delete folder \"{}\" and all its contents?", name)
+                        } else {
+                            format!("Delete file \"{}\"?", name)
+                        }
+                    }
+                })
+                .ok_text(st.delete())
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text(st.cancel())
+                .on_ok(move |_, window, cx| {
+                    let rx = spawn_tokio({
+                        let cid = cid.clone();
+                        let p = p.clone();
+                        async move { file::delete_file(cid, p).await }
+                    });
+                    let ent = ent.clone();
+                    let p_rem = p.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            if let Ok(resp) = rx.recv().await {
+                                let _ = cx.update(|window, cx| {
+                                    ent.update(cx, |app, cx| {
+                                        if resp.success {
+                                            if let Some(tab) = app.active_tab_mut() {
+                                                tab.selected_paths.remove(&p_rem);
+                                            }
+                                            Self::notify_success(
+                                                Strings(app.lang).pick("删除成功", "Deleted"),
+                                                window,
+                                                cx,
+                                            );
+                                            app.refresh_active_tab(window, cx);
+                                        } else if let Some(err) = resp.error {
+                                            Self::notify_error(err, window, cx);
+                                        }
+                                    });
+                                });
+                            }
+                        })
+                        .detach();
+                    true
+                })
+        });
+    }
+
+    // ==================== Uploads (Single, Batch, Folder, OS Drag-Drop) ====================
+
+    pub fn trigger_upload_single_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cid, target_dir)) = self
+            .active_tab()
+            .map(|t| (t.connection_id.clone(), t.current_path.clone()))
+        else {
+            return;
+        };
+        let rx_pick = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select file to upload".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx_pick.await {
+                if let Some(local_path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.upload_single_file_with_conflict_check(
+                            cid, target_dir, local_path, window, cx,
+                        );
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn upload_single_file_with_conflict_check(
+        &mut self,
+        connection_id: String,
+        target_dir: String,
+        local_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "upload".to_string());
+        let remote_path = join_remote_path(&target_dir, &file_name);
+
+        let rx_check = spawn_tokio({
+            let cid = connection_id.clone();
+            let rp = remote_path.clone();
+            async move { file::check_file_exists(cid, rp).await }
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let exists_info = rx_check.recv().await.ok().and_then(|r| r.data);
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(info) = exists_info {
+                    if info.exists && info.is_dir {
+                        Self::notify_error(
+                            Strings(app.lang).pick(
+                                "远端已存在同名文件夹，无法覆盖上传",
+                                "A remote folder with the same name exists",
+                            ),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    if info.exists {
+                        let lang = app.lang;
+                        let entity = cx.entity().clone();
+                        let fname = file_name.clone();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            let st = Strings(lang);
+                            let ent = entity.clone();
+                            let cid = connection_id.clone();
+                            let lp = local_path.clone();
+                            let rp = remote_path.clone();
+                            alert
+                                .confirm()
+                                .title(st.pick("覆盖确认", "Overwrite Confirmation"))
+                                .description(match lang {
+                                    Lang::Zh => format!("远端已存在文件 \"{}\"，是否覆盖？", fname),
+                                    Lang::En => {
+                                        format!("File \"{}\" already exists. Overwrite?", fname)
+                                    }
+                                })
+                                .ok_text(st.pick("覆盖", "Overwrite"))
+                                .ok_variant(ButtonVariant::Danger)
+                                .cancel_text(st.cancel())
+                                .on_ok(move |_, window, cx| {
+                                    ent.update(cx, |app, cx| {
+                                        app.start_single_file_upload(
+                                            cid.clone(),
+                                            lp.clone(),
+                                            rp.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    true
+                                })
+                        });
+                        return;
+                    }
+                }
+                app.start_single_file_upload(connection_id, local_path, remote_path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_single_file_upload(
+        &mut self,
+        connection_id: String,
+        local_path: PathBuf,
+        remote_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        let title = Strings(self.lang).upload_file().to_string();
+        self.transfer = Some(TransferState::new(title, file_name));
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+
+        let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
+        let lp_str = local_path.to_string_lossy().to_string();
+        let cid_run = connection_id.clone();
+        let rx_done = spawn_tokio(async move {
+            file::upload_file(Some(tx), cid_run, lp_str, remote_path, true).await
+        });
+
+        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx_done.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.transfer = None;
+                    app.sync_menu_bar_snapshot(cx);
+                    if resp.success {
+                        Self::notify_success(
+                            Strings(app.lang).pick("文件上传成功", "File uploaded"),
+                            window,
+                            cx,
+                        );
+                        app.refresh_active_tab(window, cx);
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_upload_batch_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cid, target_dir)) = self
+            .active_tab()
+            .map(|t| (t.connection_id.clone(), t.current_path.clone()))
+        else {
+            return;
+        };
+        let rx_pick = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select files to batch upload".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx_pick.await {
+                if !paths.is_empty() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.prepare_batch_upload_plan(cid, target_dir, paths, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn prepare_batch_upload_plan(
+        &mut self,
+        connection_id: String,
+        target_dir: String,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = spawn_tokio({
+            let cid = connection_id.clone();
+            let base = target_dir.clone();
+            async move {
+                let mut seen_names = HashSet::new();
+                let mut items = Vec::with_capacity(paths.len());
+                for p in paths {
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file".to_string());
+                    let duplicate = !seen_names.insert(fname.clone());
+                    let rp = join_remote_path(&base, &fname);
+                    let check = file::check_file_exists(cid.clone(), rp.clone()).await;
+                    let (exists, is_dir) = check
+                        .data
+                        .map(|d| (d.exists, d.is_dir))
+                        .unwrap_or((false, false));
+                    let action = if exists || duplicate {
+                        ConflictAction::Skip
+                    } else {
+                        ConflictAction::Overwrite
+                    };
+                    items.push(BatchUploadPlanItem {
+                        local_path: p,
+                        file_name: fname,
+                        remote_path: rp,
+                        conflict_exists: exists,
+                        conflict_is_dir: is_dir,
+                        duplicate_in_batch: duplicate,
+                        action,
+                    });
+                }
+                items
+            }
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(items) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let has_conflicts = items
+                        .iter()
+                        .any(|i| i.conflict_exists || i.duplicate_in_batch);
+                    let plan = BatchConflictModalState {
+                        connection_id,
+                        target_dir,
+                        items,
+                    };
+                    if has_conflicts {
+                        app.batch_conflict = Some(plan);
+                        cx.notify();
+                    } else {
+                        app.execute_batch_upload_plan(plan, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn execute_batch_upload_plan(
+        &mut self,
+        plan: BatchConflictModalState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total_all = plan.items.len();
+        let to_upload: Vec<BatchUploadPlanItem> = plan
+            .items
+            .into_iter()
+            .filter(|i| {
+                !(i.conflict_exists || i.duplicate_in_batch)
+                    || i.action == ConflictAction::Overwrite
+            })
+            .collect();
+        let skipped = total_all.saturating_sub(to_upload.len());
+        if to_upload.is_empty() {
+            Self::notify_info(
+                Strings(self.lang).pick("已跳过全部冲突文件", "All conflicting files skipped"),
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let title = Strings(self.lang).batch_upload().to_string();
+        let mut t = TransferState::new(title, to_upload[0].file_name.clone());
+        t.file_count = Some(to_upload.len());
+        t.file_index = Some(0);
+        self.transfer = Some(t);
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+
+        let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
+        let cid = plan.connection_id.clone();
+        let count = to_upload.len();
+
+        let rx_done = spawn_tokio(async move {
+            let mut uploaded = 0usize;
+            let mut failed = 0usize;
+            for (idx, item) in to_upload.into_iter().enumerate() {
+                let _ = tx.try_send(UploadProgressPayload {
+                    transferred: 0,
+                    total: 0,
+                    file_name: item.file_name.clone(),
+                    file_index: Some(idx),
+                    file_count: Some(count),
+                    completed: false,
+                    error: None,
+                    uploaded_count: None,
+                    failed_count: None,
+                    upload_id: None,
+                    cancelled: None,
+                });
+                let resp = file::upload_file(
+                    Some(tx.clone()),
+                    cid.clone(),
+                    item.local_path.to_string_lossy().to_string(),
+                    item.remote_path,
+                    true,
+                )
+                .await;
+                if resp.success {
+                    uploaded += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            (uploaded, failed, skipped, total_all)
+        });
+
+        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((uploaded, failed, skipped, total)) = rx_done.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.transfer = None;
+                    app.sync_menu_bar_snapshot(cx);
+                    let msg = match app.lang {
+                        Lang::Zh => format!(
+                            "批量上传完成：成功 {}，跳过 {}，失败 {}（共 {}）",
+                            uploaded, skipped, failed, total
+                        ),
+                        Lang::En => format!(
+                            "Batch upload done: {} uploaded, {} skipped, {} failed ({} total)",
+                            uploaded, skipped, failed, total
+                        ),
+                    };
+                    if failed == 0 {
+                        Self::notify_success(msg, window, cx);
+                    } else {
+                        Self::notify_warning(msg, window, cx);
+                    }
+                    app.refresh_active_tab(window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_upload_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cid, target_dir)) = self
+            .active_tab()
+            .map(|t| (t.connection_id.clone(), t.current_path.clone()))
+        else {
+            return;
+        };
+        let rx_pick = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select folder to upload".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx_pick.await {
+                if let Some(dir_path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.start_folder_upload(cid, target_dir, dir_path, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_folder_upload(
+        &mut self,
+        connection_id: String,
+        target_dir: String,
+        local_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir_name = local_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "folder".to_string());
+        let title = Strings(self.lang).upload_folder().to_string();
+        self.transfer = Some(TransferState::new(title, dir_name));
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+
+        let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
+        let local_str = local_dir.to_string_lossy().to_string();
+        let rx_done = spawn_tokio(async move {
+            file::upload_directory(Some(tx), connection_id, local_str, target_dir).await
+        });
+
+        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx_done.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.transfer = None;
+                    app.sync_menu_bar_snapshot(cx);
+                    if let Some(cnt) = resp.data {
+                        Self::notify_success(
+                            match app.lang {
+                                Lang::Zh => format!("文件夹上传完成，共上传 {} 个文件", cnt),
+                                Lang::En => format!("Folder uploaded ({} files)", cnt),
+                            },
+                            window,
+                            cx,
+                        );
+                        app.refresh_active_tab(window, cx);
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                        app.refresh_active_tab(window, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn handle_external_os_drop(
+        &mut self,
+        connection_id: String,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let target_dir = self
+            .tabs
+            .iter()
+            .find(|t| t.connection_id == connection_id)
+            .map(|t| t.current_path.clone())
+            .unwrap_or_else(|| "/".to_string());
+
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.is_file() {
+                files.push(p);
+            }
+        }
+
+        if let Some(dir) = dirs.into_iter().next() {
+            self.start_folder_upload(connection_id.clone(), target_dir.clone(), dir, window, cx);
+        } else if files.len() == 1 {
+            self.upload_single_file_with_conflict_check(
+                connection_id,
+                target_dir,
+                files.remove(0),
+                window,
+                cx,
+            );
+        } else if !files.is_empty() {
+            self.prepare_batch_upload_plan(connection_id, target_dir, files, window, cx);
+        }
+    }
+
+    fn spawn_transfer_progress_loop(
+        &self,
+        rx_prog: async_channel::Receiver<UploadProgressPayload>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut last_tray_pct: Option<u8> = None;
+            while let Ok(payload) = rx_prog.recv().await {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    if let Some(t) = app.transfer.as_mut() {
+                        t.transferred = payload.transferred;
+                        t.total = payload.total;
+                        if !payload.file_name.is_empty() {
+                            t.file_name = payload.file_name;
+                        }
+                        if payload.file_index.is_some() {
+                            t.file_index = payload.file_index;
+                        }
+                        if payload.file_count.is_some() {
+                            t.file_count = payload.file_count;
+                        }
+                        if payload.upload_id.is_some() {
+                            t.upload_id = payload.upload_id;
+                        }
+                        if payload.error.is_some() {
+                            t.error = payload.error;
+                        }
+                        if payload.uploaded_count.is_some() {
+                            t.uploaded_count = payload.uploaded_count;
+                        }
+                        if payload.failed_count.is_some() {
+                            t.failed_count = payload.failed_count;
+                        }
+                        if payload.cancelled == Some(true) {
+                            t.cancelled = true;
+                        }
+                        let pct = t.percent().round() as u8;
+                        if last_tray_pct.map(|p| pct.abs_diff(p) >= 5).unwrap_or(true) {
+                            last_tray_pct = Some(pct);
+                            app.sync_menu_bar_snapshot(cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_active_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(upload_id) = self.transfer.as_ref().and_then(|t| t.upload_id.clone()) else {
+            return;
+        };
+        let rx = spawn_tokio(async move { file::cancel_upload(upload_id).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let _ = rx.recv().await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                Self::notify_info(
+                    Strings(app.lang).pick("正在取消传输...", "Cancelling transfer..."),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    // ==================== Downloads & CLI/curl Commands ====================
+
+    pub fn trigger_download_file(
+        &mut self,
+        connection_id: String,
+        remote_path: String,
+        file_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rx_save = cx.prompt_for_new_path(&default_dir, Some(&file_name));
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(save_path))) = rx_save.await {
+                let save_str = save_path.to_string_lossy().to_string();
+                let rx_dl = spawn_tokio(async move {
+                    file::download_file(connection_id, remote_path, save_str).await
+                });
+                if let Ok(resp) = rx_dl.recv().await {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        if resp.success {
+                            Self::notify_success(
+                                match app.lang {
+                                    Lang::Zh => format!("下载完成: {}", file_name),
+                                    Lang::En => format!("Downloaded: {}", file_name),
+                                },
+                                window,
+                                cx,
+                            );
+                        } else if let Some(err) = resp.error {
+                            Self::notify_error(err, window, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_batch_download_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cid, paths)) = self.active_tab().map(|t| {
+            (
+                t.connection_id.clone(),
+                t.selected_paths.iter().cloned().collect::<Vec<_>>(),
+            )
+        }) else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let default_dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let zip_name = format!(
+            "mpfm-batch-{}.zip",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let rx_save = cx.prompt_for_new_path(&default_dir, Some(&zip_name));
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(save_path))) = rx_save.await {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.transfer = Some(TransferState::new(
+                        Strings(app.lang).batch_download(),
+                        zip_name.clone(),
+                    ));
+                    app.sync_menu_bar_snapshot(cx);
+                    cx.notify();
+                });
+                let save_str = save_path.to_string_lossy().to_string();
+                let rx_dl =
+                    spawn_tokio(
+                        async move { file::batch_download_files(cid, paths, save_str).await },
+                    );
+                if let Ok(resp) = rx_dl.recv().await {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.transfer = None;
+                        app.sync_menu_bar_snapshot(cx);
+                        if resp.success {
+                            Self::notify_success(
+                                Strings(app.lang).pick("批量 ZIP 下载完成", "Batch ZIP downloaded"),
+                                window,
+                                cx,
+                            );
+                        } else if let Some(err) = resp.error {
+                            Self::notify_error(err, window, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn copy_cli_download_command(
+        &mut self,
+        connection_id: String,
+        remote_path: String,
+        shell: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = spawn_tokio(async move {
+            file::build_download_command(connection_id, remote_path, shell.to_string()).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if let Some(cmd) = resp.data {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                        Self::notify_success(
+                            Strings(app.lang).pick("下载命令已复制到剪贴板", "Command copied"),
+                            window,
+                            cx,
+                        );
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn copy_curl_download_command(
+        &mut self,
+        connection_id: String,
+        remote_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = spawn_tokio(async move {
+            file::build_download_curl_command(connection_id, remote_path).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if let Some(cmd) = resp.data {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                        Self::notify_success(
+                            Strings(app.lang)
+                                .pick("curl 命令已复制到剪贴板", "curl command copied"),
+                            window,
+                            cx,
+                        );
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ==================== Cross-Connection Drag & Drop Copy ====================
+
+    pub fn handle_cross_connection_drop(
+        &mut self,
+        payload: DragRemoteFilePayload,
+        target_connection_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if payload.source_connection_id == target_connection_id {
+            return;
+        }
+        let target_base = self
+            .tabs
+            .iter()
+            .find(|t| t.connection_id == target_connection_id)
+            .map(|t| t.current_path.clone())
+            .or_else(|| self.last_paths.get(&target_connection_id).cloned())
+            .unwrap_or_else(|| "/".to_string());
+
+        let target_check_path = join_remote_path(&target_base, &payload.file_name);
+        let rx_check = spawn_tokio({
+            let tid = target_connection_id.clone();
+            let tp = target_check_path.clone();
+            async move { file::check_file_exists(tid, tp).await }
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let exists_info = rx_check.recv().await.ok().and_then(|r| r.data);
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(info) = exists_info {
+                    if info.exists && info.is_dir && !payload.is_dir {
+                        Self::notify_error(
+                            Strings(app.lang).pick(
+                                "目标连接已存在同名文件夹，无法覆盖",
+                                "Target folder with same name exists",
+                            ),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    if info.exists {
+                        let lang = app.lang;
+                        let entity = cx.entity().clone();
+                        let fname = payload.file_name.clone();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            let st = Strings(lang);
+                            let ent = entity.clone();
+                            let p = payload.clone();
+                            let tid = target_connection_id.clone();
+                            let tb = target_base.clone();
+                            alert
+                                .confirm()
+                                .title(st.pick("跨连接复制冲突", "Cross-Connection Copy Conflict"))
+                                .description(match lang {
+                                    Lang::Zh => format!("目标位置已存在 \"{}\"，是否覆盖？", fname),
+                                    Lang::En => format!(
+                                        "\"{}\" already exists at destination. Overwrite?",
+                                        fname
+                                    ),
+                                })
+                                .ok_text(st.pick("覆盖复制", "Overwrite"))
+                                .ok_variant(ButtonVariant::Danger)
+                                .cancel_text(st.cancel())
+                                .on_ok(move |_, window, cx| {
+                                    ent.update(cx, |app, cx| {
+                                        app.execute_cross_connection_copy(
+                                            p.clone(),
+                                            tid.clone(),
+                                            tb.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    true
+                                })
+                        });
+                        return;
+                    }
+                }
+                app.execute_cross_connection_copy(
+                    payload,
+                    target_connection_id,
+                    target_base,
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn execute_cross_connection_copy(
+        &mut self,
+        payload: DragRemoteFilePayload,
+        target_connection_id: String,
+        target_base: String,
+        overwrite: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_or_open_connection(&target_connection_id, window, cx);
+        self.transfer = Some(TransferState::new(
+            Strings(self.lang).copy_to_connection(),
+            payload.file_name.clone(),
+        ));
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+
+        let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
+        let tid = target_connection_id.clone();
+        let rx_done = spawn_tokio(async move {
+            file::copy_files_between_connections(
+                Some(tx),
+                payload.source_connection_id,
+                vec![payload.source_path],
+                tid,
+                target_base,
+                Some(overwrite),
+            )
+            .await
+        });
+
+        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx_done.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.transfer = None;
+                    app.sync_menu_bar_snapshot(cx);
+                    if let Some(summary) = resp.data {
+                        let msg = match app.lang {
+                            Lang::Zh => format!(
+                                "跨连接复制完成：成功 {}，失败 {}（共 {}）",
+                                summary.copied, summary.failed, summary.total
+                            ),
+                            Lang::En => format!(
+                                "Cross-connection copy done: {} copied, {} failed ({} total)",
+                                summary.copied, summary.failed, summary.total
+                            ),
+                        };
+                        if summary.failed == 0 {
+                            Self::notify_success(msg, window, cx);
+                        } else {
+                            Self::notify_warning(msg, window, cx);
+                        }
+                        if let Some(tab) = app
+                            .tabs
+                            .iter()
+                            .find(|t| t.connection_id == target_connection_id)
+                            .cloned()
+                        {
+                            app.load_tab_files(
+                                target_connection_id,
+                                tab.current_path,
+                                tab.page,
+                                window,
+                                cx,
+                            );
+                        }
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ==================== External Editor Sessions ====================
+
+    pub fn refresh_edit_sessions_async(
+        &mut self,
+        _connection_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = spawn_tokio(async { editor::list_edit_sessions(None).await });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx.recv().await {
+                if resp.success {
+                    let sessions = resp.data.unwrap_or_default();
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.all_active_sessions = sessions;
+                        app.sync_tab_sessions();
+                        app.sync_menu_bar_snapshot(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_edit_session_flow(
+        &mut self,
+        connection_id: String,
+        remote_path: String,
+        explicit_editor_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor_id) = explicit_editor_id.or_else(|| self.default_editor_id()) else {
+            Self::notify_warning(
+                Strings(self.lang).pick(
+                    "未检测到可用的本地编辑器，请在设置中添加",
+                    "No local editor configured. Please add one in Settings.",
+                ),
+                window,
+                cx,
+            );
+            return;
+        };
+
+        let cid = connection_id.clone();
+        let rx =
+            spawn_tokio(
+                async move { editor::start_edit_session(cid, remote_path, editor_id).await },
+            );
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if let Some(session) = resp.data {
+                        Self::notify_info(
+                            match app.lang {
+                                Lang::Zh => format!(
+                                    "已使用 {} 打开 {}，编辑保存后请点击「完成编辑」上传",
+                                    session.editor_name, session.file_name
+                                ),
+                                Lang::En => format!(
+                                    "Opened {} in {}. Click Finish Edit when done.",
+                                    session.file_name, session.editor_name
+                                ),
+                            },
+                            window,
+                            cx,
+                        );
+                        app.refresh_edit_sessions_async(Some(connection_id), window, cx);
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn finish_edit_session_by_id(
+        &mut self,
+        session_id: String,
+        mode: String,
+        save_as_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = spawn_tokio(async move {
+            editor::finish_edit_session(session_id, Some(mode), save_as_path).await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if let Some(result) = resp.data {
+                        match result.status {
+                            EditSessionStatus::Completed => {
+                                let msg = if result.uploaded {
+                                    Strings(app.lang)
+                                        .pick("编辑已完成并上传至远端", "Edit saved and uploaded")
+                                } else {
+                                    Strings(app.lang).pick(
+                                        "文件内容未变更，已结束编辑会话",
+                                        "No changes detected; session closed",
+                                    )
+                                };
+                                Self::notify_success(msg, window, cx);
+                                app.refresh_edit_sessions_async(None, window, cx);
+                                app.refresh_active_tab(window, cx);
+                            }
+                            EditSessionStatus::Conflict => {
+                                let default_save_as = suggest_save_as_path(&result.remote_path);
+                                app.edit_conflict_save_as_input.update(cx, |s, cx| {
+                                    s.set_value(default_save_as.clone(), window, cx);
+                                });
+                                app.edit_conflict = Some(EditConflictModalState {
+                                    session: result,
+                                    default_save_as,
+                                });
+                                app.refresh_edit_sessions_async(None, window, cx);
+                                cx.notify();
+                            }
+                            EditSessionStatus::UploadFailed => {
+                                let err = result.error.unwrap_or_else(|| "上传失败".to_string());
+                                Self::notify_error(err, window, cx);
+                                app.refresh_edit_sessions_async(None, window, cx);
+                            }
+                            _ => {
+                                app.refresh_edit_sessions_async(None, window, cx);
+                            }
+                        }
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn reopen_edit_session_by_id(
+        &mut self,
+        session_id: String,
+        editor_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx =
+            spawn_tokio(async move { editor::reopen_edit_session(session_id, editor_id).await });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(resp) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if let Some(res) = resp.data {
+                        Self::notify_info(
+                            match app.lang {
+                                Lang::Zh => {
+                                    format!("已重新在 {} 中打开 {}", res.editor_name, res.file_name)
+                                }
+                                Lang::En => {
+                                    format!("Reopened {} in {}", res.file_name, res.editor_name)
+                                }
+                            },
+                            window,
+                            cx,
+                        );
+                        app.refresh_edit_sessions_async(None, window, cx);
+                    } else if let Some(err) = resp.error {
+                        Self::notify_error(err, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_abandon_edit_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang;
+        let entity = cx.entity().clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let st = Strings(lang);
+            let ent = entity.clone();
+            let sid = session_id.clone();
+            alert
+                .confirm()
+                .title(st.abandon_edit())
+                .description(st.pick(
+                    "放弃编辑将丢弃本地临时修改副本，远端文件不受影响，确定继续？",
+                    "Abandoning will discard local temporary edits. Remote file remains untouched.",
+                ))
+                .ok_text(st.abandon_edit())
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text(st.cancel())
+                .on_ok(move |_, window, cx| {
+                    let rx = spawn_tokio({
+                        let sid = sid.clone();
+                        async move { editor::abandon_edit_session(sid).await }
+                    });
+                    let ent = ent.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            if let Ok(resp) = rx.recv().await {
+                                let _ = cx.update(|window, cx| {
+                                    ent.update(cx, |app, cx| {
+                                        if resp.success {
+                                            Self::notify_info(
+                                                Strings(app.lang).pick(
+                                                    "已放弃编辑会话",
+                                                    "Edit session abandoned",
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                            app.refresh_edit_sessions_async(None, window, cx);
+                                        } else if let Some(err) = resp.error {
+                                            Self::notify_error(err, window, cx);
+                                        }
+                                    });
+                                });
+                            }
+                        })
+                        .detach();
+                    true
+                })
+        });
+    }
+}
+
+fn suggest_save_as_path(remote_path: &str) -> String {
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    if let Some((stem, ext)) = remote_path.rsplit_once('.') {
+        if !ext.contains('/') {
+            return format!("{}.edit-{}.{}", stem, ts, ext);
+        }
+    }
+    format!("{}.edit-{}", remote_path, ts)
+}
+
+fn file_icon_name(file_name: &str) -> &'static str {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tiff" | "tif" => "image",
+        "xlsx" | "xls" | "xlsm" | "xlsb" | "csv" | "tsv" => "file-spreadsheet",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "json"
+        | "yaml" | "yml" | "toml" | "html" | "css" | "sql" | "sh" => "file-code",
+        "zip" | "tar" | "gz" | "7z" | "rar" => "archive",
+        "txt" | "md" | "log" | "pdf" | "docx" | "doc" => "file-text",
+        _ => "file",
+    }
+}

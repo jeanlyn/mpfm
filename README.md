@@ -6,27 +6,14 @@ A cross-platform multi-protocol file manager based on [Apache OpenDAL™](https:
 
 ## 📋 Features
 
-- 🌐 **Multi-Protocol Support**: Support for local filesystem, S3-compatible storage, FTP and other protocols
-- 🖥️ **Dual Interface**: Provides both command-line tools and modern graphical interface
-- 🔧 **Connection Management**: Save and manage multiple storage connection configurations
-- 📁 **Complete File Operations**: Support for file/directory listing, upload, download, delete, create, and more
-- 🚀 **Cross-Platform**: Support for Windows, Linux, and macOS
-- ⚡ **High Performance**: Built with Rust, featuring async I/O operations
-
-## 📚 Documentation
-
-- [Quick Start Guide (English)](docs/QUICK_START_EN.md) | [快速开始指南 (中文)](docs/QUICK_START.md)
-- [Adding New Protocol Support (English)](docs/ADDING_NEW_PROTOCOL_EN.md) | [新增协议支持指南 (中文)](docs/ADDING_NEW_PROTOCOL_ZH.md)
-- [FTP Testing Guide](tests/FTP_TEST_README.md)
-- [Architecture Overview](docs/ARCHITECTURE.md)
-
-## 📸 Demo
-
-### Main Interface Preview
-
-![MPFM Main Interface](image/mpfm_main.png)
-
-*Multi-Protocol File Manager Main Interface - Unified file management experience supporting multiple storage protocols*
+- 🌐 **Multi-Protocol Support**: Local filesystem (FS), S3-compatible storage (AWS S3 / MinIO / R2 / OSS), and FTP / FTPS
+- ⚡ **Native GPU-Accelerated UI**: Built in pure Rust with [GPUI Kit](https://gpui-kit.com/) (Zed GPUI + GPUI Component) — no WebView or Node.js runtime required
+- 🍎 **Native macOS Menu Bar Integration**:
+  - Full macOS top application menu bar (`MPFM / File / Edit / Connection / View / Window / Help`) & Dock menu with native keyboard shortcuts
+  - macOS Status Bar Menu Bar Extra (`gpui-tray`) with live transfer progress & cancel, grouped quick connections, active external edit session controls, and close-to-menu-bar support
+- 🔄 **Seamless Data Migration**: Automatically and non-destructively migrates legacy Tauri (`com.mpfm.app`) directory groups, editor settings/registry, and active edit sessions into the unified `mpfm` config/data directory while continuing to share `connections.json` with `main_cli`
+- 📁 **Complete File Operations**: Multi-tab browsing, breadcrumb & inline path bar, smart pagination, directory search, single/batch (with per-file conflict resolution)/folder upload, OS drag-and-drop upload, single & batch ZIP download, cross-connection drag-and-drop copy, multi-format preview (Text/JSON/Code/Image/Excel/CSV/Word/PDF), and external editor sessions with conflict resolution
+- 🖥️ **Dual Interface**: Native GPUI desktop app + `main_cli` command-line tool
 
 ## 🏗️ Project Architecture
 
@@ -34,88 +21,44 @@ A cross-platform multi-protocol file manager based on [Apache OpenDAL™](https:
 
 ```
 mpfm/
-├── 📁 src/                     # Rust backend source code
-│   ├── main.rs                 # Tauri GUI entry point
-│   ├── main_cli.rs             # Command-line interface entry point
-│   ├── tauri_commands.rs       # Tauri command handlers
-│   ├── 📁 cli/                 # Command-line interface module
-│   │   ├── app.rs              # CLI application main logic
-│   │   ├── commands.rs         # CLI command implementations
-│   │   └── mod.rs
-│   ├── 📁 core/                # Core functionality modules
-│   │   ├── config.rs           # Configuration management
-│   │   ├── error.rs            # Error handling
-│   │   ├── file.rs             # File operations
-│   │   └── mod.rs
-│   ├── 📁 protocols/           # Protocol adapters
-│   │   ├── fs.rs               # Local filesystem
-│   │   ├── s3.rs               # S3 protocol
-│   │   ├── traits.rs           # Protocol interface definitions
-│   │   └── mod.rs
-│   └── 📁 utils/               # Utility functions
-│       ├── logger.rs           # Logging utilities
-│       └── mod.rs
-├── 📁 ui/                      # React frontend source code
-│   ├── src/
-│   │   ├── App.tsx             # Main application component
-│   │   ├── main.tsx            # Application entry point
-│   │   ├── types.ts            # TypeScript type definitions
-│   │   ├── 📁 components/      # React components
-│   │   └── 📁 services/        # API service layer
-│   ├── package.json            # Frontend dependencies configuration
-│   └── vite.config.ts          # Vite build configuration
-├── Cargo.toml                  # Rust project configuration
-├── tauri.conf.json             # Tauri application configuration
-└── package.json                # Tauri CLI configuration
+├── 📁 src/                     # Pure Rust source code
+│   ├── main.rs                 # GPUI desktop entry point
+│   ├── main_cli.rs             # CLI entry point
+│   ├── 📁 gui/                 # GPUI Kit UI & macOS Menu Bar
+│   ├── 📁 commands/            # Decoupled async service layer
+│   ├── 📁 cli/                 # CLI commands & app
+│   ├── 📁 core/                # FileManager, connections, edit sessions, data migration (paths.rs)
+│   ├── 📁 protocols/           # OpenDAL protocol adapters (fs / s3 / ftp)
+│   └── 📁 utils/               # Logger, diagnostics, S3 bucket listing
+└── Cargo.toml                  # Rust project configuration
 ```
 
 ### Tech Stack
 
-**Backend (Rust)**
-- [OpenDAL](https://opendal.apache.org/) - Unified storage access layer
-- [Tauri](https://tauri.app/) - Cross-platform desktop application framework
+- [GPUI Kit](https://gpui-kit.com/) (`gpui-kit` / `gpui-component`) - Native GPU-accelerated Rust UI framework
+- [gpui-tray](https://crates.io/crates/gpui-tray) - Native macOS menu bar & system tray integration
+- [Apache OpenDAL™](https://opendal.apache.org/) - Unified storage access layer
 - [Tokio](https://tokio.rs/) - Async runtime
-- [Clap](https://clap.rs/) - Command-line argument parser
-
-**Frontend (TypeScript + React)**
-- [React 18](https://react.dev/) - UI framework
-- [Ant Design](https://ant.design/) - UI component library
-- [Vite](https://vitejs.dev/) - Build tool
-- [TypeScript](https://www.typescriptlang.org/) - Type safety
+- [Clap](https://clap.rs/) - CLI argument parser
 
 ## 🚀 Quick Start
 
 ### Prerequisites
 
-- Rust 1.87.0+
-- Node.js 18+
-- pnpm or npm
-
-### Install Dependencies
-
-```bash
-# Clone the project
-git clone <repository-url>
-cd mpfm
-
-# Install Rust dependencies (automatic)
-cargo check
-
-# Install frontend dependencies
-cd ui && pnpm install && cd ..
-
-# Install Tauri CLI
-pnpm install
-```
+- Latest stable Rust toolchain (`rustup update stable`)
 
 ### Launch Application
 
-#### Method 1: GUI Mode (Recommended)
-
-Launch Tauri desktop application with complete graphical interface:
+#### Method 1: GPUI Desktop Mode (Recommended)
 
 ```bash
-pnpm run tauri:dev
+cargo run --bin multi-protocol-file-manager
+```
+
+#### Method 2: CLI Mode
+
+```bash
+cargo run --bin main_cli -- --help
 ```
 
 This will:

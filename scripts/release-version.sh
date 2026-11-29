@@ -23,7 +23,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 python3 - "$repo_root" "$expected_tag" <<'PY'
-import json
 import pathlib
 import re
 import sys
@@ -37,18 +36,6 @@ if not match:
     raise SystemExit("Failed to read version from Cargo.toml")
 
 version = match.group(1)
-versions = {
-    "Cargo.toml": version,
-    "package.json": json.loads((repo_root / "package.json").read_text(encoding="utf-8"))["version"],
-    "ui/package.json": json.loads((repo_root / "ui/package.json").read_text(encoding="utf-8"))["version"],
-    "tauri.conf.json": json.loads((repo_root / "tauri.conf.json").read_text(encoding="utf-8"))["version"],
-    "tauri.win.conf.json": json.loads((repo_root / "tauri.win.conf.json").read_text(encoding="utf-8"))["version"],
-}
-
-mismatches = {path: value for path, value in versions.items() if value != version}
-if mismatches:
-    details = ", ".join(f"{path}={value}" for path, value in mismatches.items())
-    raise SystemExit(f"Version mismatch detected: Cargo.toml={version}, {details}")
 
 if expected_tag:
     normalized = expected_tag[1:] if expected_tag.startswith("v") else expected_tag

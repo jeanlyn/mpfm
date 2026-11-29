@@ -9,14 +9,13 @@ use std::time::Duration;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{command, AppHandle, Manager};
-use tauri_plugin_dialog::DialogExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::core::edit_session::RemoteFingerprint;
 use crate::core::editor_registry::{editor_id_for_path, EditorRegistry};
 use crate::core::file::FileManager;
+use crate::core::paths::{app_config_dir, app_local_data_dir};
 use crate::protocols::create_protocol;
 
 use super::types::ApiResponse;
@@ -25,7 +24,7 @@ use super::utils::get_connection_config;
 const SESSION_MANIFEST_FILE: &str = "session.json";
 const MISSING_LOCAL_CONFIRMATION_DELAY: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditSessionResult {
     pub session_id: String,
@@ -974,11 +973,8 @@ fn discover_local_editors() -> Vec<EditorDescriptor> {
         .collect()
 }
 
-fn stored_editors_path(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_local_data_dir()
-        .map(|directory| directory.join("editor-registry.json"))
-        .map_err(|error| format!("获取编辑器配置目录失败: {}", error))
+fn stored_editors_path() -> Result<PathBuf, String> {
+    app_local_data_dir().map(|directory| directory.join("editor-registry.json"))
 }
 
 fn write_private_file_atomically(path: &Path, content: &[u8]) -> Result<(), String> {
@@ -1031,8 +1027,8 @@ fn write_private_file_atomically(path: &Path, content: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
-fn load_stored_editors(app: &AppHandle) -> Vec<StoredEditor> {
-    let Ok(path) = stored_editors_path(app) else {
+fn load_stored_editors() -> Vec<StoredEditor> {
+    let Ok(path) = stored_editors_path() else {
         return Vec::new();
     };
     let Ok(content) = fs::read_to_string(path) else {
@@ -1044,8 +1040,8 @@ fn load_stored_editors(app: &AppHandle) -> Vec<StoredEditor> {
     })
 }
 
-fn save_stored_editors(app: &AppHandle, editors: &[StoredEditor]) -> Result<(), String> {
-    let path = stored_editors_path(app)?;
+fn save_stored_editors(editors: &[StoredEditor]) -> Result<(), String> {
+    let path = stored_editors_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("创建编辑器配置目录失败: {}", error))?;
     }
@@ -1061,10 +1057,8 @@ fn register_editor_descriptor(editor: &EditorDescriptor) {
     }
 }
 
-fn legacy_editor_paths(app: &AppHandle) -> (Option<PathBuf>, Vec<PathBuf>) {
-    let path = app
-        .path()
-        .app_config_dir()
+fn legacy_editor_paths() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let path = app_config_dir()
         .ok()
         .map(|directory| directory.join("editor-settings.json"));
     let Some(path) = path else {
@@ -1094,13 +1088,13 @@ fn legacy_editor_paths(app: &AppHandle) -> (Option<PathBuf>, Vec<PathBuf>) {
     (default, custom)
 }
 
-fn configured_editors(app: &AppHandle) -> Vec<DetectedEditor> {
+fn configured_editors() -> Vec<DetectedEditor> {
     let mut editors = discover_local_editors();
-    editors.extend(load_stored_editors(app).into_iter().filter_map(|stored| {
+    editors.extend(load_stored_editors().into_iter().filter_map(|stored| {
         editor_candidate_exists(&stored.path)
             .then(|| editor_descriptor(stored.name, stored.path, true))
     }));
-    let (legacy_default, mut legacy_custom) = legacy_editor_paths(app);
+    let (legacy_default, mut legacy_custom) = legacy_editor_paths();
     if let Some(default) = legacy_default.clone() {
         legacy_custom.push(default);
     }
@@ -1116,7 +1110,7 @@ fn configured_editors(app: &AppHandle) -> Vec<DetectedEditor> {
                     .iter()
                     .any(|editor| editor.editor.id == descriptor.editor.id)
                 {
-                    let _ = persist_registered_editor(app, descriptor);
+                    let _ = persist_registered_editor(descriptor);
                     editors.push(descriptor.clone());
                 }
             }
@@ -1139,8 +1133,8 @@ fn configured_editors(app: &AppHandle) -> Vec<DetectedEditor> {
         .collect()
 }
 
-fn resolve_editor(app: &AppHandle, editor_id: &str) -> Result<EditorCommand, String> {
-    let _ = configured_editors(app);
+fn resolve_editor(editor_id: &str) -> Result<EditorCommand, String> {
+    let _ = configured_editors();
     let path = editor_registry()
         .lock()
         .map_err(|_| "编辑器注册表锁已损坏".to_string())?
@@ -1150,26 +1144,23 @@ fn resolve_editor(app: &AppHandle, editor_id: &str) -> Result<EditorCommand, Str
     editor_command_from_path(path)
 }
 
-fn persist_registered_editor(app: &AppHandle, editor: &EditorDescriptor) -> Result<(), String> {
-    let mut stored = load_stored_editors(app);
+fn persist_registered_editor(editor: &EditorDescriptor) -> Result<(), String> {
+    let mut stored = load_stored_editors();
     stored.retain(|item| item.id != editor.editor.id);
     stored.push(StoredEditor {
         id: editor.editor.id.clone(),
         name: editor.editor.name.clone(),
         path: editor.path.clone(),
     });
-    save_stored_editors(app, &stored)
+    save_stored_editors(&stored)
 }
 
-fn session_root(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_local_data_dir()
-        .map(|directory| directory.join("edit-sessions"))
-        .map_err(|error| format!("获取编辑会话目录失败: {}", error))
+fn session_root() -> Result<PathBuf, String> {
+    app_local_data_dir().map(|directory| directory.join("edit-sessions"))
 }
 
-fn create_secure_session_directory(app: &AppHandle, session_id: &str) -> Result<PathBuf, String> {
-    let directory = session_root(app)?.join(session_id);
+fn create_secure_session_directory(session_id: &str) -> Result<PathBuf, String> {
+    let directory = session_root()?.join(session_id);
     fs::create_dir_all(&directory).map_err(|error| format!("创建编辑会话目录失败: {}", error))?;
     #[cfg(unix)]
     {
@@ -1288,11 +1279,11 @@ fn scan_session_records(root: &Path) -> Result<Vec<EditSessionRecord>, String> {
     Ok(restored)
 }
 
-fn restore_sessions(app: &AppHandle) -> Result<(), String> {
+fn restore_sessions() -> Result<(), String> {
     restore_once(
         SESSION_RESTORE_GATE.get_or_init(|| Mutex::new(SessionRestoreGate::default())),
         || {
-            let root = session_root(app)?;
+            let root = session_root()?;
             let restored = scan_session_records(&root)?;
             let mut sessions = edit_sessions()
                 .lock()
@@ -1443,12 +1434,11 @@ fn session_result(
 }
 
 async fn start_session(
-    app: &AppHandle,
     connection_id: &str,
     remote_path: &str,
     editor_id: &str,
 ) -> Result<EditSessionResult, String> {
-    restore_sessions(app)?;
+    restore_sessions()?;
     retire_confirmed_missing_sessions(
         edit_sessions(),
         Some(connection_id),
@@ -1470,14 +1460,14 @@ async fn start_session(
         return Err("该远端文件已有活动编辑会话".to_string());
     }
 
-    let editor = resolve_editor(app, editor_id)?;
+    let editor = resolve_editor(editor_id)?;
     let file_manager = create_file_manager(connection_id)?;
     let baseline_before = file_manager
         .remote_fingerprint(remote_path)
         .await
         .map_err(|error| format!("获取远端文件版本失败: {}", error))?;
     let session_id = Uuid::new_v4().to_string();
-    let directory = create_secure_session_directory(app, &session_id)?;
+    let directory = create_secure_session_directory(&session_id)?;
     let mut directory_guard = ProvisionalSessionDirectory::new(directory.clone());
     let local_path = directory.join(sanitize_file_name(remote_path));
     file_manager
@@ -1558,12 +1548,11 @@ async fn start_session(
 }
 
 async fn finish_session(
-    app: &AppHandle,
     session_id: &str,
     mode: &str,
     save_as_path: Option<String>,
 ) -> Result<EditSessionResult, String> {
-    restore_sessions(app)?;
+    restore_sessions()?;
     let _operation = claim_session_operation(session_id)?;
     let mut record = edit_sessions()
         .lock()
@@ -1734,11 +1723,10 @@ async fn finish_session(
 }
 
 async fn reopen_session(
-    app: &AppHandle,
     session_id: &str,
     editor_id: Option<String>,
 ) -> Result<EditSessionResult, String> {
-    restore_sessions(app)?;
+    restore_sessions()?;
     let _operation = claim_session_operation(session_id)?;
     let mut record = edit_sessions()
         .lock()
@@ -1756,7 +1744,7 @@ async fn reopen_session(
         .filter(|id| !id.trim().is_empty())
         .or_else(|| (!record.editor_id.is_empty()).then(|| record.editor_id.clone()))
         .ok_or_else(|| "原编辑器信息不可用，请重新选择编辑器".to_string())?;
-    let editor = resolve_editor(app, &editor_id)?;
+    let editor = resolve_editor(&editor_id)?;
     Command::new(&editor.executable)
         .args(&editor.prefix_args)
         .arg(&record.local_path)
@@ -1775,12 +1763,10 @@ async fn reopen_session(
     Ok(session_result(&record, &digest, false))
 }
 
-#[command]
-pub fn detect_local_editors(app: AppHandle) -> ApiResponse<Vec<DetectedEditor>> {
-    ApiResponse::success(configured_editors(&app))
+pub fn detect_local_editors() -> ApiResponse<Vec<DetectedEditor>> {
+    ApiResponse::success(configured_editors())
 }
 
-#[command]
 pub fn list_local_applications() -> ApiResponse<Vec<DetectedEditor>> {
     let applications = discover_local_applications();
     for application in &applications {
@@ -1794,13 +1780,12 @@ pub fn list_local_applications() -> ApiResponse<Vec<DetectedEditor>> {
     )
 }
 
-#[command]
-pub fn register_detected_editor(app: AppHandle, editor_id: String) -> ApiResponse<DetectedEditor> {
+pub fn register_detected_editor(editor_id: String) -> ApiResponse<DetectedEditor> {
     let editor = discover_local_applications()
         .into_iter()
         .find(|editor| editor.editor.id == editor_id);
     match editor {
-        Some(editor) => match persist_registered_editor(&app, &editor) {
+        Some(editor) => match persist_registered_editor(&editor) {
             Ok(()) => {
                 register_editor_descriptor(&editor);
                 ApiResponse::success(editor.editor)
@@ -1811,27 +1796,7 @@ pub fn register_detected_editor(app: AppHandle, editor_id: String) -> ApiRespons
     }
 }
 
-#[command]
-pub async fn choose_and_register_local_editor(app: AppHandle) -> ApiResponse<DetectedEditor> {
-    let dialog_app = app.clone();
-    let selected = tokio::task::spawn_blocking(move || {
-        let builder = dialog_app
-            .dialog()
-            .file()
-            .set_title("选择文本编辑器应用或可执行文件");
-        #[cfg(target_os = "windows")]
-        let builder = builder.add_filter("Applications", &["exe"]);
-        builder.blocking_pick_file()
-    })
-    .await;
-    let selected = match selected {
-        Ok(Some(path)) => match path.into_path() {
-            Ok(path) => path,
-            Err(error) => return ApiResponse::error(format!("读取编辑器路径失败: {}", error)),
-        },
-        Ok(None) => return ApiResponse::error("用户取消选择编辑器".to_string()),
-        Err(error) => return ApiResponse::error(format!("打开编辑器选择器失败: {}", error)),
-    };
+pub fn register_local_editor_path(selected: PathBuf) -> ApiResponse<DetectedEditor> {
     if !editor_candidate_exists(&selected) {
         return ApiResponse::error("选择的编辑器不存在".to_string());
     }
@@ -1841,7 +1806,7 @@ pub async fn choose_and_register_local_editor(app: AppHandle) -> ApiResponse<Det
         Err(error) => return ApiResponse::error(error),
     };
     let editor = editor_descriptor(command.display_name, selected, true);
-    match persist_registered_editor(&app, &editor) {
+    match persist_registered_editor(&editor) {
         Ok(()) => {
             register_editor_descriptor(&editor);
             ApiResponse::success(editor.editor)
@@ -1850,15 +1815,14 @@ pub async fn choose_and_register_local_editor(app: AppHandle) -> ApiResponse<Det
     }
 }
 
-#[command]
-pub fn remove_registered_editor(app: AppHandle, editor_id: String) -> ApiResponse<bool> {
-    let mut stored = load_stored_editors(&app);
+pub fn remove_registered_editor(editor_id: String) -> ApiResponse<bool> {
+    let mut stored = load_stored_editors();
     let before = stored.len();
     stored.retain(|editor| editor.id != editor_id);
     if before == stored.len() {
         return ApiResponse::error("只能移除用户添加的编辑器".to_string());
     }
-    match save_stored_editors(&app, &stored) {
+    match save_stored_editors(&stored) {
         Ok(()) => {
             if let Ok(mut registry) = editor_registry().lock() {
                 registry.remove(&editor_id);
@@ -1869,25 +1833,21 @@ pub fn remove_registered_editor(app: AppHandle, editor_id: String) -> ApiRespons
     }
 }
 
-#[command]
 pub async fn start_edit_session(
-    app: AppHandle,
     connection_id: String,
     remote_path: String,
     editor_id: String,
 ) -> ApiResponse<EditSessionResult> {
-    match start_session(&app, &connection_id, &remote_path, &editor_id).await {
+    match start_session(&connection_id, &remote_path, &editor_id).await {
         Ok(result) => ApiResponse::success(result),
         Err(error) => ApiResponse::error(error),
     }
 }
 
-#[command]
 pub async fn list_edit_sessions(
-    app: AppHandle,
     connection_id: Option<String>,
 ) -> ApiResponse<Vec<EditSessionResult>> {
-    if let Err(error) = restore_sessions(&app) {
+    if let Err(error) = restore_sessions() {
         return ApiResponse::error(error);
     }
     if let Err(error) = retire_confirmed_missing_sessions(
@@ -1924,15 +1884,12 @@ pub async fn list_edit_sessions(
     ApiResponse::success(results)
 }
 
-#[command]
 pub async fn finish_edit_session(
-    app: AppHandle,
     session_id: String,
     mode: Option<String>,
     save_as_path: Option<String>,
 ) -> ApiResponse<EditSessionResult> {
     match finish_session(
-        &app,
         &session_id,
         mode.as_deref().unwrap_or("normal"),
         save_as_path,
@@ -1944,24 +1901,18 @@ pub async fn finish_edit_session(
     }
 }
 
-#[command]
 pub async fn reopen_edit_session(
-    app: AppHandle,
     session_id: String,
     editor_id: Option<String>,
 ) -> ApiResponse<EditSessionResult> {
-    match reopen_session(&app, &session_id, editor_id).await {
+    match reopen_session(&session_id, editor_id).await {
         Ok(result) => ApiResponse::success(result),
         Err(error) => ApiResponse::error(error),
     }
 }
 
-#[command]
-pub async fn abandon_edit_session(
-    app: AppHandle,
-    session_id: String,
-) -> ApiResponse<EditSessionResult> {
-    if let Err(error) = restore_sessions(&app) {
+pub async fn abandon_edit_session(session_id: String) -> ApiResponse<EditSessionResult> {
+    if let Err(error) = restore_sessions() {
         return ApiResponse::error(error);
     }
     let _operation = match claim_session_operation(&session_id) {

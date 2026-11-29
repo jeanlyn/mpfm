@@ -13,9 +13,6 @@ source "${script_dir}/common.sh"
 setup_repo_env
 cd "$REPO_ROOT"
 
-echo "[build-release] bootstrap dependencies"
-bash "${script_dir}/bootstrap.sh"
-
 echo "[build-release] verify version metadata"
 bash "${script_dir}/release-version.sh" >/dev/null
 
@@ -28,12 +25,7 @@ cargo test --verbose
 echo "[build-release] build CLI"
 bash "${script_dir}/build-cli.sh"
 
-echo "[build-release] build desktop bundle"
-if [ "$(uname -s)" = "Darwin" ]; then
-  echo "[build-release] macOS detected, building dmg bundle"
-  bash "${script_dir}/build-desktop.sh" --bundles dmg
-else
-  bash "${script_dir}/build-desktop.sh"
-fi
+echo "[build-release] build GPUI desktop binary"
+bash "${script_dir}/build-desktop.sh"
 
 echo "[build-release] done"

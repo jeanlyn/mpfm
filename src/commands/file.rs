@@ -9,15 +9,11 @@ use opendal::Operator;
 use crate::core::file::{copy_remote_file_between_operators, FileManager};
 use crate::core::{Error, Result};
 use crate::protocols::create_protocol;
+use async_channel::Sender;
 use serde::Serialize;
-use tauri::command;
-use tauri::{AppHandle, Emitter};
-use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use super::types::{ApiResponse, FileInfo, PaginatedFileList};
 use super::utils::get_connection_config;
-
-const UPLOAD_PROGRESS_EVENT: &str = "upload-progress";
 
 /// 全局上传取消令牌表：uploadId -> 取消标志。
 /// 上传开始时注册，上传结束（成功/失败/取消）后移除。
@@ -69,45 +65,53 @@ fn generate_upload_id() -> String {
     format!("upload_{}_{}", ts, n)
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct UploadProgressPayload {
-    transferred: u64,
-    total: u64,
-    file_name: String,
+pub struct UploadProgressPayload {
+    pub transferred: u64,
+    pub total: u64,
+    pub file_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    file_index: Option<usize>,
+    pub file_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    file_count: Option<usize>,
-    completed: bool,
+    pub file_count: Option<usize>,
+    pub completed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub error: Option<String>,
     /// 目录上传汇总：成功文件数（仅完成事件携带）
     #[serde(skip_serializing_if = "Option::is_none")]
-    uploaded_count: Option<usize>,
+    pub uploaded_count: Option<usize>,
     /// 目录上传汇总：失败文件数（仅完成事件携带）
     #[serde(skip_serializing_if = "Option::is_none")]
-    failed_count: Option<usize>,
-    /// 当前上传的唯一 ID，前端用于发起取消
+    pub failed_count: Option<usize>,
+    /// 当前上传的唯一 ID，用于发起取消
     #[serde(skip_serializing_if = "Option::is_none")]
-    upload_id: Option<String>,
+    pub upload_id: Option<String>,
     /// 是否已被用户取消（完成事件携带）
     #[serde(skip_serializing_if = "Option::is_none")]
-    cancelled: Option<bool>,
+    pub cancelled: Option<bool>,
 }
 
-fn emit_upload_progress(app: &AppHandle, payload: UploadProgressPayload) {
-    let _ = app.emit(UPLOAD_PROGRESS_EVENT, payload);
+fn emit_upload_progress(
+    progress_tx: &Option<Sender<UploadProgressPayload>>,
+    payload: UploadProgressPayload,
+) {
+    if let Some(tx) = progress_tx {
+        let _ = tx.try_send(payload);
+    }
 }
 
-fn maybe_emit_upload_progress(enabled: bool, app: &AppHandle, payload: UploadProgressPayload) {
+fn maybe_emit_upload_progress(
+    enabled: bool,
+    progress_tx: &Option<Sender<UploadProgressPayload>>,
+    payload: UploadProgressPayload,
+) {
     if enabled {
-        emit_upload_progress(app, payload);
+        emit_upload_progress(progress_tx, payload);
     }
 }
 
 /// 取消指定上传。置位取消标志后，上传循环在下一个分块检查点中止上传。
-#[command]
 pub async fn cancel_upload(upload_id: String) -> ApiResponse<bool> {
     let found = set_upload_cancelled(&upload_id);
     if found {
@@ -341,7 +345,6 @@ fn format_download_curl_command(
     }
 }
 
-#[command]
 pub async fn list_files(connection_id: String, path: String) -> ApiResponse<Vec<FileInfo>> {
     match get_connection_config(&connection_id) {
         Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
@@ -366,7 +369,6 @@ pub async fn list_files(connection_id: String, path: String) -> ApiResponse<Vec<
     }
 }
 
-#[command]
 pub async fn list_files_paginated(
     connection_id: String,
     path: String,
@@ -405,9 +407,8 @@ pub async fn list_files_paginated(
     }
 }
 
-#[command]
 pub async fn upload_file(
-    app: AppHandle,
+    progress_tx: Option<Sender<UploadProgressPayload>>,
     connection_id: String,
     local_path: String,
     remote_path: String,
@@ -418,7 +419,7 @@ pub async fn upload_file(
             Ok(protocol) => match protocol.create_operator() {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
-                    let app_for_progress = app.clone();
+                    let tx_for_progress = progress_tx.clone();
                     let upload_id = generate_upload_id();
                     let cancel_flag = register_upload_cancel_token(&upload_id);
                     // 复用进度回调中已读取到的文件总大小，避免完成事件再次 stat 文件
@@ -436,7 +437,7 @@ pub async fn upload_file(
                                 }
                                 maybe_emit_upload_progress(
                                     emit_progress,
-                                    &app_for_progress,
+                                    &tx_for_progress,
                                     UploadProgressPayload {
                                         transferred,
                                         total,
@@ -467,7 +468,7 @@ pub async fn upload_file(
                                 .unwrap_or_else(|| "uploaded_file".to_string());
                             maybe_emit_upload_progress(
                                 emit_progress,
-                                &app,
+                                &progress_tx,
                                 UploadProgressPayload {
                                     transferred: total_size,
                                     total: total_size,
@@ -491,7 +492,7 @@ pub async fn upload_file(
                                 .unwrap_or_else(|| "uploaded_file".to_string());
                             maybe_emit_upload_progress(
                                 emit_progress,
-                                &app,
+                                &progress_tx,
                                 UploadProgressPayload {
                                     transferred: 0,
                                     total: 0,
@@ -515,7 +516,7 @@ pub async fn upload_file(
                                 .unwrap_or_else(|| "uploaded_file".to_string());
                             maybe_emit_upload_progress(
                                 emit_progress,
-                                &app,
+                                &progress_tx,
                                 UploadProgressPayload {
                                     transferred: 0,
                                     total: 0,
@@ -542,9 +543,8 @@ pub async fn upload_file(
     }
 }
 
-#[command]
 pub async fn upload_directory(
-    app: AppHandle,
+    progress_tx: Option<Sender<UploadProgressPayload>>,
     connection_id: String,
     local_dir_path: String,
     remote_base_path: String,
@@ -554,7 +554,7 @@ pub async fn upload_directory(
             Ok(protocol) => match protocol.create_operator() {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
-                    let app_for_progress = app.clone();
+                    let tx_for_progress = progress_tx.clone();
                     let upload_id = generate_upload_id();
                     let cancel_flag = register_upload_cancel_token(&upload_id);
                     let upload_id_for_cb = upload_id.clone();
@@ -564,7 +564,7 @@ pub async fn upload_directory(
                             &remote_base_path,
                             move |file_index, file_count, transferred, total, file_name, error| {
                                 emit_upload_progress(
-                                    &app_for_progress,
+                                    &tx_for_progress,
                                     UploadProgressPayload {
                                         transferred,
                                         total,
@@ -591,7 +591,7 @@ pub async fn upload_directory(
                     match result {
                         Ok(res) => {
                             // 部分失败也视为整体失败，但在 error 中说明成功/失败明细，
-                            // 便于前端区分"全部成功"与"部分成功"。
+                            // 便于界面区分"全部成功"与"部分成功"。
                             let payload_error = if res.is_full_success() {
                                 None
                             } else {
@@ -601,7 +601,7 @@ pub async fn upload_directory(
                                 ))
                             };
                             emit_upload_progress(
-                                &app,
+                                &progress_tx,
                                 UploadProgressPayload {
                                     transferred: 0,
                                     total: 0,
@@ -627,7 +627,7 @@ pub async fn upload_directory(
                         }
                         Err(e) if e.is_cancelled() => {
                             emit_upload_progress(
-                                &app,
+                                &progress_tx,
                                 UploadProgressPayload {
                                     transferred: 0,
                                     total: 0,
@@ -646,7 +646,7 @@ pub async fn upload_directory(
                         }
                         Err(e) => {
                             emit_upload_progress(
-                                &app,
+                                &progress_tx,
                                 UploadProgressPayload {
                                     transferred: 0,
                                     total: 0,
@@ -673,7 +673,6 @@ pub async fn upload_directory(
     }
 }
 
-#[command]
 pub async fn download_file(
     connection_id: String,
     remote_path: String,
@@ -700,7 +699,6 @@ pub async fn download_file(
     }
 }
 
-#[command]
 pub async fn build_download_command(
     connection_id: String,
     remote_path: String,
@@ -725,7 +723,6 @@ pub async fn build_download_command(
     }
 }
 
-#[command]
 pub async fn build_download_curl_command(
     connection_id: String,
     remote_path: String,
@@ -744,22 +741,13 @@ pub async fn build_download_curl_command(
     }
 }
 
-#[command]
-pub fn copy_text_to_clipboard(app: tauri::AppHandle, text: String) -> ApiResponse<bool> {
-    match app.clipboard().write_text(text) {
-        Ok(_) => ApiResponse::success(true),
-        Err(e) => ApiResponse::error(format!("复制到剪贴板失败: {}", e)),
-    }
-}
-
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PathExistsInfo {
-    exists: bool,
-    is_dir: bool,
+    pub exists: bool,
+    pub is_dir: bool,
 }
 
-#[command]
 pub async fn check_file_exists(connection_id: String, path: String) -> ApiResponse<PathExistsInfo> {
     match get_connection_config(&connection_id) {
         Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
@@ -781,7 +769,6 @@ pub async fn check_file_exists(connection_id: String, path: String) -> ApiRespon
     }
 }
 
-#[command]
 pub async fn delete_file(connection_id: String, path: String) -> ApiResponse<bool> {
     match get_connection_config(&connection_id) {
         Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
@@ -801,7 +788,6 @@ pub async fn delete_file(connection_id: String, path: String) -> ApiResponse<boo
     }
 }
 
-#[command]
 pub async fn create_directory(connection_id: String, path: String) -> ApiResponse<bool> {
     match get_connection_config(&connection_id) {
         Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
@@ -826,7 +812,6 @@ pub async fn create_directory(connection_id: String, path: String) -> ApiRespons
     }
 }
 
-#[command]
 pub async fn get_directory_count(connection_id: String, path: String) -> ApiResponse<usize> {
     match get_connection_config(&connection_id) {
         Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
@@ -957,7 +942,6 @@ mod tests {
     }
 }
 
-#[command]
 pub async fn search_files(
     connection_id: String,
     path: String,
@@ -1017,7 +1001,39 @@ async fn entries_to_file_info(
     }
 }
 
-#[command]
+/// 读取文件原始字节（限制 5MB，供 GPUI 预览使用）
+pub async fn read_file_bytes(connection_id: String, path: String) -> ApiResponse<Vec<u8>> {
+    match get_connection_config(&connection_id) {
+        Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
+            Ok(protocol) => match protocol.create_operator() {
+                Ok(operator) => {
+                    let file_manager = FileManager::new(operator);
+                    match file_manager.get_file_info(&path).await {
+                        Ok(Some(info)) => {
+                            if let Some(size) = info.size {
+                                if size > 5 * 1024 * 1024 {
+                                    return ApiResponse::error(
+                                        "文件太大，无法预览（限制5MB）".to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => return ApiResponse::error("文件不存在".to_string()),
+                        Err(e) => return ApiResponse::error(format!("获取文件信息失败: {}", e)),
+                    }
+                    match file_manager.read_file(&path).await {
+                        Ok(content) => ApiResponse::success(content.to_bytes().to_vec()),
+                        Err(e) => ApiResponse::error(format!("读取文件失败: {}", e)),
+                    }
+                }
+                Err(e) => ApiResponse::error(format!("创建操作符失败: {}", e)),
+            },
+            Err(e) => ApiResponse::error(format!("创建协议失败: {}", e)),
+        },
+        Err(e) => ApiResponse::error(e),
+    }
+}
+
 pub async fn get_file_content(
     connection_id: String,
     path: String,
@@ -1091,7 +1107,6 @@ pub async fn get_file_content(
     }
 }
 
-#[command]
 pub async fn batch_download_files(
     connection_id: String,
     file_paths: Vec<String>,
@@ -1129,9 +1144,8 @@ fn create_operator_for_connection(
         .map_err(|e| format!("创建操作符失败: {}", e))
 }
 
-#[command]
 pub async fn copy_files_between_connections(
-    app: AppHandle,
+    progress_tx: Option<Sender<UploadProgressPayload>>,
     source_connection_id: String,
     source_paths: Vec<String>,
     target_connection_id: String,
@@ -1183,7 +1197,7 @@ pub async fn copy_files_between_connections(
         if cancel_flag.load(Ordering::Relaxed) {
             remove_upload_cancel_token(&upload_id);
             emit_upload_progress(
-                &app,
+                &progress_tx,
                 UploadProgressPayload {
                     transferred: 0,
                     total: 0,
@@ -1201,7 +1215,7 @@ pub async fn copy_files_between_connections(
             return ApiResponse::error("复制已取消".to_string());
         }
 
-        let app_for_progress = app.clone();
+        let tx_for_progress = progress_tx.clone();
         let upload_id_for_cb = upload_id.clone();
         let file_index = index;
         let result = copy_remote_file_between_operators(
@@ -1212,7 +1226,7 @@ pub async fn copy_files_between_connections(
             overwrite,
             move |transferred, total, file_name| {
                 emit_upload_progress(
-                    &app_for_progress,
+                    &tx_for_progress,
                     UploadProgressPayload {
                         transferred,
                         total,
@@ -1240,7 +1254,7 @@ pub async fn copy_files_between_connections(
                 failed_count += 1;
                 remove_upload_cancel_token(&upload_id);
                 emit_upload_progress(
-                    &app,
+                    &progress_tx,
                     UploadProgressPayload {
                         transferred: 0,
                         total: 0,
@@ -1269,7 +1283,7 @@ pub async fn copy_files_between_connections(
                     e
                 );
                 emit_upload_progress(
-                    &app,
+                    &progress_tx,
                     UploadProgressPayload {
                         transferred: 0,
                         total: 0,
@@ -1290,7 +1304,7 @@ pub async fn copy_files_between_connections(
 
     remove_upload_cancel_token(&upload_id);
     emit_upload_progress(
-        &app,
+        &progress_tx,
         UploadProgressPayload {
             transferred: 0,
             total: 0,

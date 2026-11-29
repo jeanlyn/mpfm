@@ -16,5 +16,5 @@ if [ "${1:-}" = "--" ]; then
   shift
 fi
 
-echo "[build-desktop] tauri build"
-run_pnpm exec tauri build "$@"
+echo "[build-desktop] cargo build --release --bin multi-protocol-file-manager"
+cargo build --release --bin multi-protocol-file-manager "$@"

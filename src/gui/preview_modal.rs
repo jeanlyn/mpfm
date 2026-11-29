@@ -1,0 +1,840 @@
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::commands::file;
+
+use super::app_view::MpfmApp;
+use super::i18n::{Lang, Strings};
+use super::models::format_bytes;
+use super::preview::{parse_preview_bytes, rebuild_rotated_image, PreviewData, PreviewModalState};
+use super::{lucide, spawn_tokio};
+
+const MAX_PREVIEW_BYTES: u64 = 5 * 1024 * 1024;
+
+impl MpfmApp {
+    pub fn open_file_preview(
+        &mut self,
+        connection_id: String,
+        remote_path: String,
+        file_name: String,
+        file_size: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sz) = file_size {
+            if sz > MAX_PREVIEW_BYTES {
+                Self::notify_warning(
+                    Strings(self.lang).pick(
+                        "文件大于 5MB，请下载后查看",
+                        "File exceeds 5MB preview limit. Please download instead.",
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+
+        self.preview = Some(PreviewModalState {
+            connection_id: connection_id.clone(),
+            remote_path: remote_path.clone(),
+            file_name: file_name.clone(),
+            file_size,
+            loading: true,
+            error: None,
+            data: None,
+        });
+        cx.notify();
+
+        let fname = file_name.clone();
+        let rx = spawn_tokio(async move {
+            let resp = file::read_file_bytes(connection_id, remote_path).await;
+            if !resp.success {
+                return Err(resp.error.unwrap_or_else(|| "读取文件失败".to_string()));
+            }
+            let bytes = resp.data.unwrap_or_default();
+            tokio::task::spawn_blocking(move || parse_preview_bytes(&fname, bytes))
+                .await
+                .map_err(|e| format!("预览解析任务失败: {}", e))?
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    if let Some(state) = app.preview.as_mut() {
+                        if state.file_name == file_name {
+                            state.loading = false;
+                            match result {
+                                Ok(data) => {
+                                    state.data = Some(data);
+                                    state.error = None;
+                                }
+                                Err(err) => {
+                                    state.error = Some(err);
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn render_preview_overlay(
+        &self,
+        state: &PreviewModalState,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let s = Strings(self.lang);
+        let size_label = state.file_size.map(format_bytes).unwrap_or_default();
+        let dl_cid = state.connection_id.clone();
+        let dl_rp = state.remote_path.clone();
+        let dl_fn = state.file_name.clone();
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(black().opacity(0.55))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .w(px(960.0))
+                    .max_w_full()
+                    .h(px(680.0))
+                    .max_h_full()
+                    .rounded_lg()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_xl()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // 头部
+                    .child(
+                        div()
+                            .h(px(46.0))
+                            .px_4()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(lucide("eye").small().text_color(theme.primary))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(state.file_name.clone()),
+                                    )
+                                    .when(!size_label.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(theme.muted)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(size_label),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new("preview-close-top")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(lucide("x"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // 主体内容
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(self.render_preview_body(state, cx)),
+                    )
+                    // 底部操作栏
+                    .child(
+                        div()
+                            .h(px(48.0))
+                            .px_4()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("preview-download-btn")
+                                    .small()
+                                    .icon(lucide("download"))
+                                    .label(s.download())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.trigger_download_file(
+                                            dl_cid.clone(),
+                                            dl_rp.clone(),
+                                            dl_fn.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("preview-close-btn")
+                                    .primary()
+                                    .small()
+                                    .label(s.close())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_preview_body(&self, state: &PreviewModalState, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let s = Strings(self.lang);
+
+        if state.loading {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(s.pick("正在加载预览内容...", "Loading preview..."))
+                .into_any_element();
+        }
+
+        if let Some(err) = &state.error {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_6()
+                .child(lucide("triangle-alert").large().text_color(theme.danger))
+                .child(div().text_sm().text_color(theme.danger).child(err.clone()))
+                .into_any_element();
+        }
+
+        let Some(data) = &state.data else {
+            return div().flex_1().into_any_element();
+        };
+
+        match data {
+            PreviewData::Text { text } => div()
+                .id("preview-text-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_4()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .child(text.clone())
+                .into_any_element(),
+
+            PreviewData::Json {
+                raw,
+                pretty,
+                parse_error,
+                is_pretty,
+            } => {
+                let shown = if *is_pretty {
+                    pretty.clone()
+                } else {
+                    raw.clone()
+                };
+                let pretty_flag = *is_pretty;
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("json-pretty-btn")
+                                            .xsmall()
+                                            .with_variant(if pretty_flag {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Default
+                                            })
+                                            .label(s.pick("格式化", "Pretty"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(p) = this.preview.as_mut() {
+                                                    if let Some(PreviewData::Json {
+                                                        is_pretty,
+                                                        ..
+                                                    }) = p.data.as_mut()
+                                                    {
+                                                        *is_pretty = true;
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("json-raw-btn")
+                                            .xsmall()
+                                            .with_variant(if !pretty_flag {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Default
+                                            })
+                                            .label(s.pick("原始文本", "Raw"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(p) = this.preview.as_mut() {
+                                                    if let Some(PreviewData::Json {
+                                                        is_pretty,
+                                                        ..
+                                                    }) = p.data.as_mut()
+                                                    {
+                                                        *is_pretty = false;
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .when_some(parse_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.warning)
+                                        .child(format!("JSON warning: {}", err)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("preview-json-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .p_4()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .child(shown),
+                    )
+                    .into_any_element()
+            }
+
+            PreviewData::Code { language, lines } => {
+                let total_lines = lines.len();
+                let preview_lines: Vec<(usize, String)> = lines
+                    .iter()
+                    .take(2000)
+                    .enumerate()
+                    .map(|(i, l)| (i + 1, l.clone()))
+                    .collect();
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted.opacity(0.4))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(language.clone())
+                            .child(match self.lang {
+                                Lang::Zh => format!("共 {} 行", total_lines),
+                                Lang::En => format!("{} lines", total_lines),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("preview-code-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .p_3()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .children(preview_lines.into_iter().map(|(ln, content)| {
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .py(px(1.0))
+                                    .child(
+                                        div()
+                                            .w(px(44.0))
+                                            .text_right()
+                                            .text_color(theme.muted_foreground.opacity(0.7))
+                                            .child(ln.to_string()),
+                                    )
+                                    .child(div().flex_1().child(content))
+                            })),
+                    )
+                    .into_any_element()
+            }
+
+            PreviewData::Image {
+                display_image,
+                width,
+                height,
+                zoom,
+                rotation_deg,
+                is_svg,
+                ..
+            } => {
+                let z = *zoom;
+                let rot = *rotation_deg;
+                let w = *width;
+                let h = *height;
+                let svg_flag = *is_svg;
+                let display_w = if w > 0 {
+                    (w as f32 * z).clamp(40.0, 2400.0)
+                } else {
+                    420.0 * z
+                };
+                let display_h = if h > 0 {
+                    (h as f32 * z).clamp(40.0, 2400.0)
+                } else {
+                    320.0 * z
+                };
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("img-zoom-out")
+                                            .xsmall()
+                                            .icon(lucide("zoom-out"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_preview_image_zoom(-0.2, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("img-zoom-reset")
+                                            .xsmall()
+                                            .label(format!("{:.0}%", z * 100.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reset_preview_image(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("img-zoom-in")
+                                            .xsmall()
+                                            .icon(lucide("zoom-in"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_preview_image_zoom(0.2, cx);
+                                            })),
+                                    )
+                                    .when(!svg_flag, |el| {
+                                        el.child(
+                                            Button::new("img-rot-ccw")
+                                                .xsmall()
+                                                .icon(lucide("rotate-ccw"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.rotate_preview_image(-90, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("img-rot-cw")
+                                                .xsmall()
+                                                .icon(lucide("rotate-cw"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.rotate_preview_image(90, cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                if w > 0 && h > 0 {
+                                    format!("{} × {} px · {}°", w, h, rot)
+                                } else {
+                                    "SVG".to_string()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("preview-img-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_scrollbar()
+                            .bg(theme.muted.opacity(0.35))
+                            .p_4()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(display_image.clone())
+                                    .w(px(display_w))
+                                    .h(px(display_h))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            PreviewData::Spreadsheet {
+                sheets,
+                active_sheet,
+                page,
+                page_size,
+            } => {
+                let sheet_idx = (*active_sheet).min(sheets.len().saturating_sub(1));
+                let sheet = &sheets[sheet_idx];
+                let total_rows = sheet.rows.len();
+                let total_pages = total_rows.div_ceil(*page_size).max(1);
+                let cur_page = (*page).min(total_pages - 1);
+                let start = cur_page * *page_size;
+                let end = (start + *page_size).min(total_rows);
+                let page_rows = sheet.rows[start..end].to_vec();
+                let headers = sheet.headers.clone();
+                let truncated = sheet.truncated;
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(sheets.len() > 1, |el| {
+                        el.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .gap_1()
+                                .children(sheets.iter().enumerate().map(|(i, sh)| {
+                                    Button::new(("sheet-tab", i))
+                                        .xsmall()
+                                        .with_variant(if i == sheet_idx {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Default
+                                        })
+                                        .label(sh.name.clone())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(p) = this.preview.as_mut() {
+                                                if let Some(PreviewData::Spreadsheet {
+                                                    active_sheet,
+                                                    page,
+                                                    ..
+                                                }) = p.data.as_mut()
+                                                {
+                                                    *active_sheet = i;
+                                                    *page = 0;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("preview-sheet-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_scrollbar()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .bg(theme.table_head)
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .children(headers.into_iter().map(|h| {
+                                        div()
+                                            .w(px(140.0))
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(h)
+                                    })),
+                            )
+                            .children(page_rows.into_iter().enumerate().map(|(r_i, row)| {
+                                div()
+                                    .flex()
+                                    .bg(if r_i % 2 == 1 {
+                                        theme.table_even
+                                    } else {
+                                        theme.table
+                                    })
+                                    .border_b_1()
+                                    .border_color(theme.table_row_border)
+                                    .children(row.into_iter().map(|cell| {
+                                        div()
+                                            .w(px(140.0))
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(cell)
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Page {} / {} · {} rows{}",
+                                cur_page + 1,
+                                total_pages,
+                                total_rows,
+                                if truncated { " (max 1000)" } else { "" }
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("sheet-prev")
+                                            .xsmall()
+                                            .disabled(cur_page == 0)
+                                            .label(s.pick("上一页", "Prev"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) = this.preview.as_mut() {
+                                                    if let Some(PreviewData::Spreadsheet {
+                                                        page,
+                                                        ..
+                                                    }) = p.data.as_mut()
+                                                    {
+                                                        *page = page.saturating_sub(1);
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sheet-next")
+                                            .xsmall()
+                                            .disabled(cur_page + 1 >= total_pages)
+                                            .label(s.pick("下一页", "Next"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) = this.preview.as_mut() {
+                                                    if let Some(PreviewData::Spreadsheet {
+                                                        page,
+                                                        ..
+                                                    }) = p.data.as_mut()
+                                                    {
+                                                        *page += 1;
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            PreviewData::Word { paragraphs, notice } => div()
+                .id("preview-word-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when_some(notice.clone(), |el, note| {
+                    el.child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.warning.opacity(0.15))
+                            .text_color(theme.warning)
+                            .text_xs()
+                            .child(note),
+                    )
+                })
+                .children(paragraphs.iter().map(|p| div().text_sm().child(p.clone())))
+                .into_any_element(),
+
+            PreviewData::Pdf {
+                size_bytes,
+                page_estimate,
+                temp_path,
+            } => {
+                let open_path = temp_path.clone();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .p_8()
+                    .child(lucide("file-text").large().text_color(theme.primary))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(state.file_name.clone()),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        match page_estimate {
+                            Some(pages) => format!(
+                                "PDF · {} · ~{} {}",
+                                format_bytes(*size_bytes as u64),
+                                pages,
+                                s.pick("页", "pages")
+                            ),
+                            None => format!("PDF · {}", format_bytes(*size_bytes as u64)),
+                        },
+                    ))
+                    .when_some(open_path, |el, path| {
+                        el.child(
+                            Button::new("pdf-open-system")
+                                .primary()
+                                .icon(lucide("external-link"))
+                                .label(s.pick("使用系统预览打开 PDF", "Open in System Preview"))
+                                .on_click(move |_, _, cx| {
+                                    cx.open_with_system(&path);
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn adjust_preview_image_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if let Some(p) = self.preview.as_mut() {
+            if let Some(PreviewData::Image { zoom, .. }) = p.data.as_mut() {
+                *zoom = (*zoom + delta).clamp(0.1, 5.0);
+                cx.notify();
+            }
+        }
+    }
+
+    fn reset_preview_image(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.preview.as_mut() {
+            if let Some(PreviewData::Image {
+                original_bytes,
+                display_image,
+                width,
+                height,
+                zoom,
+                rotation_deg,
+                is_svg,
+            }) = p.data.as_mut()
+            {
+                *zoom = 1.0;
+                if *rotation_deg != 0 && !*is_svg {
+                    *rotation_deg = 0;
+                    if let Ok((img, w, h)) = rebuild_rotated_image(original_bytes, 0) {
+                        *display_image = img;
+                        *width = w;
+                        *height = h;
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn rotate_preview_image(&mut self, delta_deg: i32, cx: &mut Context<Self>) {
+        if let Some(p) = self.preview.as_mut() {
+            if let Some(PreviewData::Image {
+                original_bytes,
+                display_image,
+                width,
+                height,
+                rotation_deg,
+                is_svg,
+                ..
+            }) = p.data.as_mut()
+            {
+                if !*is_svg {
+                    *rotation_deg = (*rotation_deg + delta_deg).rem_euclid(360);
+                    if let Ok((img, w, h)) = rebuild_rotated_image(original_bytes, *rotation_deg) {
+                        *display_image = img;
+                        *width = w;
+                        *height = h;
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+}

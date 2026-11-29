@@ -20,8 +20,6 @@ cargo fmt --all
 
 echo "[fix] clippy auto-fix (best effort)"
 if cargo clippy --help 2>/dev/null | grep -q -- '--fix'; then
-	# Applies machine-applicable clippy suggestions.
-	# Note: some clippy warnings can't be auto-fixed and must be handled manually.
 	cargo clippy --fix --allow-dirty --allow-staged --all-targets --all-features
 else
 	echo "[fix] cargo clippy --fix not supported on this toolchain; skip auto-fix"
@@ -29,8 +27,5 @@ fi
 
 echo "[fix] clippy strict check (-D warnings)"
 cargo clippy --all-targets --all-features -- -D warnings
-
-echo "[fix] frontend type-check"
-run_pnpm --dir ui run type-check
 
 echo "[fix] done"

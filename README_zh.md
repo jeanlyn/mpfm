@@ -6,20 +6,14 @@
 
 ## 📋 功能特点
 
-- 🌐 **多协议支持**：支持本地文件系统、S3 兼容存储等多种协议
-- 🖥️ **双界面模式**：提供命令行工具和现代化图形界面
-- 🔧 **连接管理**：可保存和管理多个存储连接配置
-- 📁 **完整文件操作**：支持文件/目录的列表、上传、下载、删除、创建等操作
-- 🚀 **跨平台**：支持 Windows、Linux 和 macOS
-- ⚡ **高性能**：基于 Rust 构建，异步 I/O 操作
-
-## 📸 演示效果
-
-### 主界面预览
-
-![MPFM 主界面](image/mpfm_main.png)
-
-*多协议文件管理器主界面 - 支持多种存储协议的统一文件管理体验*
+- 🌐 **多协议支持**：支持本地文件系统 (FS)、S3 兼容存储（AWS S3 / MinIO / R2 / OSS 等）、FTP / FTPS
+- ⚡ **原生 GPU 渲染**：基于 [GPUI Kit](https://gpui-kit.com/)（Zed GPUI + GPUI Component）全栈纯 Rust 构建，告别 WebView 与 Node.js 依赖
+- 🍎 **macOS Menu Bar 深度集成**：
+  - 原生顶部应用菜单栏（MPFM / 文件 / 编辑 / 连接 / 视图 / 窗口 / 帮助）与标准快捷键（`⌘N` / `⌘U` / `⌘R` / `⌘F` / `⌘B` / `⌘,` / `⌘W` 等）
+  - 右上角状态栏图标（Menu Bar Extra）：显示实时传输进度与取消入口、按分组快速唤起连接、正在编辑的外部编辑会话快捷上传、关闭窗口驻留菜单栏
+- 🔄 **无损数据迁移**：首次启动自动从旧版 Tauri（`com.mpfm.app`）无损复制连接分组、编辑器配置与活跃编辑会话到统一 `mpfm` 目录，与 `main_cli` 共享 `connections.json`
+- 📁 **完整文件操作**：多标签页、面包屑与路径编辑、智能分页、目录搜索、单文件/批量（含冲突逐项处理）/文件夹上传、拖拽上传、单文件/ZIP 批量下载、跨连接拖拽复制、多格式预览（文本/JSON/代码/图片缩放旋转/Excel/CSV/Word/PDF）、外部编辑器会话与冲突解决
+- 🖥️ **双界面模式**：提供 GPUI 桌面应用和 `main_cli` 命令行工具
 
 ## 🏗️ 项目架构
 
@@ -27,98 +21,52 @@
 
 ```
 mpfm/
-├── 📁 src/                     # Rust 后端源码
-│   ├── main.rs                 # Tauri 图形界面入口
+├── 📁 src/                     # 全栈 Rust 源码
+│   ├── main.rs                 # GPUI 桌面应用入口
 │   ├── main_cli.rs             # 命令行界面入口
-│   ├── tauri_commands.rs       # Tauri 命令处理
+│   ├── 📁 gui/                 # GPUI Kit 桌面界面与 macOS Menu Bar
+│   │   ├── mod.rs              # 应用启动、Tokio 桥接、窗口生命周期与快捷键
+│   │   ├── app_view.rs         # 主窗口布局、TitleBar、StatusBar 与传输/冲突弹窗
+│   │   ├── menu_bar.rs         # macOS 原生应用菜单栏 + Dock 菜单 + 状态栏图标 (gpui-tray)
+│   │   ├── sidebar.rs          # 连接管理、分组拖拽、S3 桶切换与导入导出
+│   │   ├── file_manager.rs     # 多标签文件浏览器、上传/下载/拖拽/外部编辑会话
+│   │   ├── preview.rs          # 纯 Rust 多格式预览解析引擎
+│   │   ├── preview_modal.rs    # 文件预览弹窗 UI
+│   │   ├── settings_dialog.rs  # 语言、外观主题、菜单栏、编辑器与诊断设置
+│   │   ├── i18n.rs             # 中英文双语本地化
+│   │   ├── models.rs           # 视图状态与数据模型
+│   │   └── actions.rs          # 全局 GPUI Actions
+│   ├── 📁 commands/            # 解耦后的异步业务服务层
 │   ├── 📁 cli/                 # 命令行界面模块
-│   │   ├── app.rs              # CLI 应用主逻辑
-│   │   ├── commands.rs         # CLI 命令实现
-│   │   └── mod.rs
-│   ├── 📁 core/                # 核心功能模块
-│   │   ├── config.rs           # 配置管理
-│   │   ├── error.rs            # 错误处理
-│   │   ├── file.rs             # 文件操作
-│   │   └── mod.rs
-│   ├── 📁 protocols/           # 协议适配器
-│   │   ├── fs.rs               # 本地文件系统
-│   │   ├── s3.rs               # S3 协议
-│   │   ├── traits.rs           # 协议接口定义
-│   │   └── mod.rs
-│   └── 📁 utils/               # 工具函数
-│       ├── logger.rs           # 日志工具
-│       └── mod.rs
-├── 📁 ui/                      # React 前端源码
-│   ├── src/
-│   │   ├── App.tsx             # 主应用组件
-│   │   ├── main.tsx            # 应用入口
-│   │   ├── types.ts            # TypeScript 类型定义
-│   │   ├── 📁 components/      # React 组件
-│   │   └── 📁 services/        # API 服务层
-│   ├── package.json            # 前端依赖配置
-│   └── vite.config.ts          # Vite 构建配置
-├── Cargo.toml                  # Rust 项目配置
-├── tauri.conf.json             # Tauri 应用配置
-└── package.json                # Tauri CLI 配置
+│   ├── 📁 core/                # 核心文件管理、连接配置、编辑会话与数据迁移 (paths.rs)
+│   ├── 📁 protocols/           # OpenDAL 协议适配器 (fs / s3 / ftp)
+│   └── 📁 utils/               # 日志、诊断报告、S3 桶列表
+└── Cargo.toml                  # Rust 项目配置
 ```
 
 ### 技术栈
 
-**后端 (Rust)**
-- [OpenDAL](https://opendal.apache.org/) - 统一存储访问层
-- [Tauri](https://tauri.app/) - 跨平台桌面应用框架
+- [GPUI Kit](https://gpui-kit.com/) (`gpui-kit` / `gpui-component`) - 原生 GPU 加速桌面 UI 框架与组件库
+- [gpui-tray](https://crates.io/crates/gpui-tray) - 原生 macOS 状态栏 / 系统托盘集成
+- [Apache OpenDAL™](https://opendal.apache.org/) - 统一存储访问层
 - [Tokio](https://tokio.rs/) - 异步运行时
 - [Clap](https://clap.rs/) - 命令行参数解析
-
-**前端 (TypeScript + React)**
-- [React 18](https://react.dev/) - UI 框架
-- [Ant Design](https://ant.design/) - UI 组件库
-- [Vite](https://vitejs.dev/) - 构建工具
-- [TypeScript](https://www.typescriptlang.org/) - 类型安全
 
 ## 🚀 快速开始
 
 ### 环境要求
 
-- Rust 1.87.0+
-- Node.js 18+
-- pnpm 或 npm
-
-### 安装依赖
-
-```bash
-# 克隆项目
-git clone <repository-url>
-cd mpfm
-
-# 安装 Rust 依赖（自动）
-cargo check
-
-# 安装前端依赖
-cd ui && pnpm install && cd ..
-
-# 安装 Tauri CLI
-pnpm install
-```
+- Rust stable（支持 Rust 2024 edition，建议通过 `rustup update stable` 保持最新）
 
 ### 启动应用
 
-#### 方法1：图形界面模式（推荐）
-
-启动 Tauri 桌面应用，包含完整的图形界面：
+#### 方法1：GPUI 桌面模式（推荐）
 
 ```bash
-pnpm run tauri:dev
+cargo run --bin multi-protocol-file-manager
 ```
 
-这会：
-1. 自动启动前端开发服务器（React + Vite）
-2. 编译并运行 Rust 后端
-3. 打开桌面应用窗口
-
 #### 方法2：命令行模式
-
-仅使用命令行工具：
 
 ```bash
 # 查看帮助
@@ -127,17 +75,6 @@ cargo run --bin main_cli -- --help
 # 查看可用命令
 cargo run --bin main_cli
 ```
-
-#### 方法3：前端演示模式
-
-仅启动前端界面（演示模式，使用模拟数据）：
-
-```bash
-cd ui
-pnpm dev
-```
-
-然后在浏览器中访问 `http://localhost:1420`
 
 ## 💻 使用指南
 
