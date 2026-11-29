@@ -4,6 +4,7 @@ pub mod editor_registry;
 pub mod error;
 pub mod file;
 pub mod paths;
+pub mod updater;
 
 pub use config::{ConnectionConfig, ConnectionManager};
 pub use error::{Error, Result};

@@ -115,28 +115,48 @@ impl MpfmApp {
                 .into_any_element();
         }
 
+        let filter_query = self
+            .sidebar_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+
         let conn_map: HashMap<&str, &ConnectionInfo> = self
             .connections
             .iter()
+            .filter(|c| {
+                filter_query.is_empty()
+                    || c.name.to_lowercase().contains(&filter_query)
+                    || c.protocol_type.to_lowercase().contains(&filter_query)
+                    || c.config
+                        .get("bucket")
+                        .map(|b| b.to_lowercase().contains(&filter_query))
+                        .unwrap_or(false)
+                    || c.config
+                        .get("host")
+                        .map(|h| h.to_lowercase().contains(&filter_query))
+                        .unwrap_or(false)
+            })
             .map(|c| (c.id.as_str(), c))
             .collect();
 
         let groups_snapshot = self.groups.clone();
 
         div()
-            .w(px(276.0))
+            .w(px(272.0))
             .h_full()
             .flex()
             .flex_col()
             .bg(theme.sidebar)
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .border_color(theme.sidebar_border.opacity(0.65))
             .child(
-                // 顶部标题与主操作栏
+                // Codex / Linear 风格侧边栏头部：标题 + 新建与工具按钮 + 实时过滤框
                 div()
-                    .p_3()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -147,16 +167,26 @@ impl MpfmApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.sidebar_foreground)
+                                    .text_color(theme.muted_foreground)
                                     .child(s.connections()),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap(px(2.0))
+                                    .child(
+                                        Button::new("sidebar-add-conn")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(lucide("plus"))
+                                            .tooltip(s.add_connection())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_add_connection_dialog(None, window, cx);
+                                            })),
+                                    )
                                     .child(
                                         Button::new("sidebar-reload")
                                             .ghost()
@@ -190,223 +220,226 @@ impl MpfmApp {
                             ),
                     )
                     .child(
-                        Button::new("sidebar-add-conn")
-                            .primary()
+                        Input::new(&self.sidebar_filter_input)
                             .small()
-                            .w_full()
-                            .icon(lucide("plus"))
-                            .label(s.add_connection())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_add_connection_dialog(None, window, cx);
-                            })),
+                            .cleanable(true)
+                            .prefix(lucide("search").xsmall().text_color(theme.muted_foreground)),
                     ),
             )
             .child(
-                // 分组与连接列表（可滚动）
+                // 分组与连接列表（非挤压滚动容器）
                 div()
                     .id("sidebar-groups-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(
-                        groups_snapshot
-                            .into_iter()
-                            .enumerate()
-                            .map(|(g_idx, group)| {
-                                let is_default = group.id == "default";
-                                let group_id = group.id.clone();
-                                let group_id_drop = group.id.clone();
-                                let group_name = if is_default {
-                                    s.default_group_name().to_string()
-                                } else {
-                                    group.name.clone()
-                                };
-
-                                let mut group_conns: Vec<ConnectionInfo> = group
-                                    .connection_ids
-                                    .iter()
-                                    .filter_map(|id| {
-                                        conn_map.get(id.as_str()).map(|c| (*c).clone())
-                                    })
-                                    .collect();
-                                group_conns.sort_by(|a, b| {
-                                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
-                                });
-                                let count = group_conns.len();
-                                let expanded = group.expanded;
-
-                                div()
+                    .child(
+                        div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(
-                                // 分组头部（支持拖拽连接放入）
-                                div()
-                                    .id(("group-header", g_idx))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|st| st.bg(theme.list_hover))
-                                    .drag_over::<DragConnectionPayload>(move |st, _, _, cx| {
-                                        st.bg(cx.theme().primary.opacity(0.18))
-                                            .border_1()
-                                            .border_color(cx.theme().primary)
-                                    })
-                                    .on_drop::<DragConnectionPayload>(cx.listener(
-                                        move |this, payload: &DragConnectionPayload, window, cx| {
-                                            this.move_connection_to_group(
-                                                &payload.connection_id,
-                                                &group_id_drop,
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .on_click(cx.listener({
-                                        let gid = group_id.clone();
-                                        move |this, _, _, cx| {
-                                            this.toggle_group_expanded(&gid, cx);
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .min_w_0()
-                                            .child(
-                                                lucide(if expanded {
-                                                    "chevron-down"
-                                                } else {
-                                                    "chevron-right"
-                                                })
-                                                .xsmall()
-                                                .text_color(theme.muted_foreground),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.sidebar_foreground)
-                                                    .truncate()
-                                                    .child(group_name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .rounded_full()
-                                                    .bg(theme.muted)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(count.to_string()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(2.0))
-                                            .child(
-                                                Button::new(("group-add-conn", g_idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(lucide("plus"))
-                                                    .tooltip(s.add_connection())
-                                                    .on_click(cx.listener({
-                                                        let gid = group_id.clone();
-                                                        move |this, _, window, cx| {
-                                                            this.open_add_connection_dialog(
-                                                                Some(gid.clone()),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    })),
-                                            )
-                                            .when(!is_default, |el| {
-                                                let gid_edit = group_id.clone();
-                                                let gid_del = group_id.clone();
-                                                el.child(
-                                                    Button::new(("group-edit", g_idx))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(lucide("pencil"))
-                                                        .tooltip(s.edit_group())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.open_group_dialog(
-                                                                    Some(gid_edit.clone()),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new(("group-del", g_idx))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(lucide("trash"))
-                                                        .tooltip(s.delete_group())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.confirm_delete_group(
-                                                                    gid_del.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .when(expanded, |el| {
-                                el.child(
+                            .flex_shrink_0()
+                            .px_2()
+                            .pb_3()
+                            .gap_3()
+                            .children(groups_snapshot.into_iter().enumerate().map(
+                                |(g_idx, group)| {
+                                    let is_default = group.id == "default";
+                                    let group_id = group.id.clone();
+                                    let group_id_drop = group.id.clone();
+                                    let group_name = if is_default {
+                                        s.default_group_name().to_string()
+                                    } else {
+                                        group.name.clone()
+                                    };
+
+                                    let mut group_conns: Vec<ConnectionInfo> = group
+                                        .connection_ids
+                                        .iter()
+                                        .filter_map(|id| {
+                                            conn_map.get(id.as_str()).map(|c| (*c).clone())
+                                        })
+                                        .collect();
+                                    group_conns.sort_by_key(|a| a.name.to_lowercase());
+                                    let count = group_conns.len();
+                                    let expanded = group.expanded || !filter_query.is_empty();
+
                                     div()
                                         .flex()
                                         .flex_col()
+                                        .flex_shrink_0()
                                         .gap(px(2.0))
-                                        .pl_2()
-                                        .children(group_conns.into_iter().enumerate().map(
-                                            |(c_idx, conn)| {
-                                                self.render_connection_row(
-                                                    g_idx * 1000 + c_idx,
-                                                    conn,
-                                                    cx,
+                                        .child(
+                                            // 分组头部（支持拖拽连接放入）
+                                            div()
+                                                .id(("group-header", g_idx))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .px_2()
+                                                .py(px(4.0))
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .hover(|st| st.bg(theme.list_hover.opacity(0.6)))
+                                                .drag_over::<DragConnectionPayload>(
+                                                    move |st, _, _, cx| {
+                                                        st.bg(cx.theme().primary.opacity(0.16))
+                                                            .border_1()
+                                                            .border_color(cx.theme().primary)
+                                                    },
                                                 )
-                                            },
-                                        )),
-                                )
-                            })
-                            }),
-                    )
-                    .child(
-                        Button::new("sidebar-new-group")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .icon(lucide("folder-plus"))
-                            .label(s.add_group())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_group_dialog(None, window, cx);
-                            })),
+                                                .on_drop::<DragConnectionPayload>(cx.listener(
+                                                    move |this,
+                                                          payload: &DragConnectionPayload,
+                                                          window,
+                                                          cx| {
+                                                        this.move_connection_to_group(
+                                                            &payload.connection_id,
+                                                            &group_id_drop,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .on_click(cx.listener({
+                                                    let gid = group_id.clone();
+                                                    move |this, _, _, cx| {
+                                                        this.toggle_group_expanded(&gid, cx);
+                                                    }
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .min_w_0()
+                                                        .child(
+                                                            lucide(if expanded {
+                                                                "chevron-down"
+                                                            } else {
+                                                                "chevron-right"
+                                                            })
+                                                            .xsmall()
+                                                            .text_color(theme.muted_foreground),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.muted_foreground)
+                                                                .truncate()
+                                                                .child(group_name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(
+                                                                    theme.muted_foreground
+                                                                        .opacity(0.75),
+                                                                )
+                                                                .child(count.to_string()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            Button::new(("group-add-conn", g_idx))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(lucide("plus"))
+                                                                .tooltip(s.add_connection())
+                                                                .on_click(cx.listener({
+                                                                    let gid = group_id.clone();
+                                                                    move |this, _, window, cx| {
+                                                                        this.open_add_connection_dialog(
+                                                                            Some(gid.clone()),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                })),
+                                                        )
+                                                        .when(!is_default, |el| {
+                                                            let gid_edit = group_id.clone();
+                                                            let gid_del = group_id.clone();
+                                                            el.child(
+                                                                Button::new(("group-edit", g_idx))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(lucide("pencil"))
+                                                                    .tooltip(s.edit_group())
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.open_group_dialog(
+                                                                                Some(gid_edit.clone()),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new(("group-del", g_idx))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(lucide("trash"))
+                                                                    .tooltip(s.delete_group())
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.confirm_delete_group(
+                                                                                gid_del.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .when(expanded, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .children(group_conns.into_iter().enumerate().map(
+                                                        |(c_idx, conn)| {
+                                                            self.render_connection_row(
+                                                                g_idx * 1000 + c_idx,
+                                                                conn,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                },
+                            ))
+                            .child(
+                                div().pt_1().child(
+                                    Button::new("sidebar-new-group")
+                                        .ghost()
+                                        .small()
+                                        .w_full()
+                                        .icon(lucide("folder-plus"))
+                                        .label(s.add_group())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_group_dialog(None, window, cx);
+                                        })),
+                                ),
+                            ),
                     ),
             )
             .child(
                 // 底部快捷设置入口
                 div()
-                    .p_2()
+                    .px_2()
+                    .py_2()
                     .border_t_1()
-                    .border_color(theme.sidebar_border)
+                    .border_color(theme.sidebar_border.opacity(0.65))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -421,14 +454,30 @@ impl MpfmApp {
                             })),
                     )
                     .child(
-                        Button::new("sidebar-footer-diag")
-                            .ghost()
-                            .xsmall()
-                            .icon(lucide("info"))
-                            .tooltip(s.diagnostics())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.export_diagnostics_flow(window, cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("sidebar-footer-version")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(format!("v{}", crate::VERSION))
+                                    .tooltip(s.pick("检查软件更新", "Check for Updates"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.check_for_updates_manual(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sidebar-footer-diag")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(lucide("info"))
+                                    .tooltip(s.diagnostics())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export_diagnostics_flow(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -465,6 +514,7 @@ impl MpfmApp {
         div()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap(px(2.0))
             .child(
                 div()
@@ -473,19 +523,25 @@ impl MpfmApp {
                     .items_center()
                     .justify_between()
                     .px_2()
-                    .py(px(6.0))
-                    .rounded_md()
+                    .py(px(7.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if active {
+                        theme.border.opacity(0.75)
+                    } else {
+                        theme.transparent
+                    })
                     .cursor_pointer()
                     .bg(if active {
-                        theme.list_active
+                        theme.background
                     } else {
                         theme.transparent
                     })
                     .hover(|st| {
                         st.bg(if active {
-                            theme.list_active
+                            theme.background
                         } else {
-                            theme.list_hover
+                            theme.list_hover.opacity(0.75)
                         })
                     })
                     .on_drag(drag_payload, |payload, _pos, _window, cx| {
@@ -593,10 +649,20 @@ impl MpfmApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(10.0))
                             .min_w_0()
                             .flex_1()
-                            .child(lucide(icon_name).small().text_color(icon_color))
+                            .child(
+                                div()
+                                    .size(px(26.0))
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .bg(icon_color.opacity(0.14))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(lucide(icon_name).xsmall().text_color(icon_color)),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -606,19 +672,22 @@ impl MpfmApp {
                                     .child(
                                         div()
                                             .text_sm()
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
                                             .text_color(theme.foreground)
                                             .truncate()
                                             .child(conn.name.clone()),
                                     )
-                                    .when(is_s3 && !current_bucket.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .truncate()
-                                                .child(current_bucket.clone()),
-                                        )
-                                    }),
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(super::app_view::connection_subtitle(&conn)),
+                                    ),
                             ),
                     )
                     .child(
@@ -959,11 +1028,12 @@ impl MpfmApp {
                         {
                             *slot = updated;
                         }
-                        // 如果该连接标签页已打开，重置路径至 `/` 并刷新
+                        // 如果该连接标签页已打开，重置路径与导航历史至 `/` 并刷新
                         if let Some(tab) =
                             app.tabs.iter_mut().find(|t| t.connection_id == cid_after)
                         {
                             tab.current_path = "/".to_string();
+                            tab.reset_history();
                             tab.page = 0;
                             tab.selected_paths.clear();
                         }

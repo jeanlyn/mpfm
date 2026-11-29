@@ -8,13 +8,49 @@ pub mod preview;
 pub mod preview_modal;
 pub mod settings_dialog;
 pub mod sidebar;
+pub mod updater_ui;
 
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::component::{Icon, Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use log::{error, info};
+
+/// 内嵌应用图标（icons/icon.png）
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../icons/icon.png");
+
+static APP_ICON_IMAGE: OnceLock<Arc<gpui_kit::Image>> = OnceLock::new();
+
+pub fn app_icon_image() -> Arc<gpui_kit::Image> {
+    APP_ICON_IMAGE
+        .get_or_init(|| {
+            Arc::new(gpui_kit::Image::from_bytes(
+                ImageFormat::Png,
+                APP_ICON_PNG.to_vec(),
+            ))
+        })
+        .clone()
+}
+
+/// 在 macOS 上将 Dock 和 ⌘Tab 应用切换器图标设置为内嵌的 `icons/icon.png`
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(APP_ICON_PNG);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
+    }
+}
 
 use crate::commands::config::{load_app_settings_sync, AppSettings};
 use crate::core::paths::migrate_legacy_tauri_data;
@@ -105,6 +141,8 @@ pub fn run_desktop_app() {
 
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        set_macos_dock_icon();
 
         let lang = Lang::from_code(&initial_settings.language);
         apply_theme_mode(&initial_settings.theme_mode, None, cx);
@@ -141,6 +179,7 @@ pub fn run_desktop_app() {
 fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-k", ToggleCommandPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-n", NewConnection, None),
         KeyBinding::new("cmd-r", ReloadConnections, Some("Sidebar")),
@@ -150,8 +189,18 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-f", FocusSearch, None),
         KeyBinding::new("cmd-w", CloseActiveTab, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-[", NavigateBack, None),
+        KeyBinding::new("alt-left", NavigateBack, None),
+        KeyBinding::new("cmd-]", NavigateForward, None),
+        KeyBinding::new("alt-right", NavigateForward, None),
         KeyBinding::new("cmd-up", NavigateUp, None),
         KeyBinding::new("cmd-shift-h", NavigateRoot, None),
+        KeyBinding::new("cmd-l", EditPath, None),
+        KeyBinding::new("cmd-shift-[", PreviousTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("cmd-shift-]", NextTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("escape", CloseOverlay, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
     ]);
 }
@@ -269,9 +318,21 @@ fn register_global_actions(cx: &mut App) {
         });
     });
 
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.check_for_updates_manual(window, cx);
+        });
+    });
+
     cx.on_action(|_: &OpenSettings, cx| {
         dispatch_to_app(cx, true, |app, window, cx| {
             app.open_settings_dialog(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleCommandPalette, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.toggle_command_palette(window, cx);
         });
     });
 
@@ -373,6 +434,18 @@ fn register_global_actions(cx: &mut App) {
         });
     });
 
+    cx.on_action(|_: &NavigateBack, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.navigate_active_tab_back(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &NavigateForward, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.navigate_active_tab_forward(window, cx);
+        });
+    });
+
     cx.on_action(|_: &NavigateUp, cx| {
         dispatch_to_app(cx, false, |app, window, cx| {
             app.navigate_active_tab_up(window, cx);
@@ -382,6 +455,30 @@ fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &NavigateRoot, cx| {
         dispatch_to_app(cx, false, |app, window, cx| {
             app.navigate_active_tab_to("/".to_string(), window, cx);
+        });
+    });
+
+    cx.on_action(|_: &EditPath, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.start_inline_path_edit(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &PreviousTab, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.switch_active_tab_relative(-1, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &NextTab, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.switch_active_tab_relative(1, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &CloseOverlay, cx| {
+        dispatch_to_app(cx, false, |app, _window, cx| {
+            app.close_top_overlay(cx);
         });
     });
 

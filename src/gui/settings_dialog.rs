@@ -19,6 +19,7 @@ use super::{lucide, spawn_tokio};
 
 impl MpfmApp {
     pub fn open_about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity().clone();
         let lang = self.lang;
         let cfg_dir = app_config_dir()
             .map(|p| p.display().to_string())
@@ -27,6 +28,7 @@ impl MpfmApp {
         window.open_dialog(cx, move |dialog, _, cx| {
             let st = Strings(lang);
             let theme = cx.theme();
+            let ent_upd = entity.clone();
             dialog
                 .title(st.pick("关于 MPFM", "About MPFM"))
                 .w(px(440.0))
@@ -37,9 +39,21 @@ impl MpfmApp {
                         .gap_3()
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("MPFM v{}", VERSION)),
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    img(super::app_icon_image())
+                                        .size(px(48.0))
+                                        .rounded_lg()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("MPFM v{}", VERSION)),
+                                ),
                         )
                         .child(
                             div()
@@ -65,13 +79,26 @@ impl MpfmApp {
                         ),
                 )
                 .footer(
-                    DialogFooter::new().child(
-                        Button::new("about-close")
-                            .primary()
-                            .small()
-                            .label(st.close())
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
+                    DialogFooter::new()
+                        .child(
+                            Button::new("about-check-updates")
+                                .small()
+                                .icon(lucide("refresh-cw"))
+                                .label(st.pick("检查更新", "Check for Updates"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    ent_upd.update(cx, |app, cx| {
+                                        app.check_for_updates_manual(window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("about-close")
+                                .primary()
+                                .small()
+                                .label(st.close())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
                 )
         });
     }
@@ -86,6 +113,8 @@ impl MpfmApp {
             let lang = app_read.lang;
             let theme_mode = app_read.settings.theme_mode.clone();
             let close_to_menu_bar = app_read.settings.close_to_menu_bar;
+            let auto_check_updates = app_read.settings.auto_check_updates;
+            let available_update = app_read.available_update_version().map(str::to_string);
             let editors = app_read.configured_editors.clone();
             let default_editor_id = app_read.editor_settings.default_editor_id.clone();
             let st = Strings(lang);
@@ -208,6 +237,78 @@ impl MpfmApp {
                                         }
                                     }),
                             ),
+                        )
+                        // 3.5 软件更新
+                        .child(
+                            section_block(st.pick("软件更新", "Software Updates"), theme)
+                                .child(
+                                    Switch::new("set-auto-check-updates")
+                                        .checked(auto_check_updates)
+                                        .label(st.pick(
+                                            "启动时自动检查新版本",
+                                            "Automatically check for updates on launch",
+                                        ))
+                                        .on_change({
+                                            let ent = entity.clone();
+                                            move |checked, _, cx| {
+                                                let val = *checked;
+                                                ent.update(cx, |app, cx| {
+                                                    app.set_auto_check_updates(val, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if available_update.is_some() {
+                                                    theme.primary
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .child(match &available_update {
+                                                    Some(ver) => match lang {
+                                                        Lang::Zh => {
+                                                            format!("发现新版本 v{}（当前 v{}）", ver, VERSION)
+                                                        }
+                                                        Lang::En => {
+                                                            format!("Update v{} available (current v{})", ver, VERSION)
+                                                        }
+                                                    },
+                                                    None => match lang {
+                                                        Lang::Zh => format!("当前版本：v{}", VERSION),
+                                                        Lang::En => format!("Current version: v{}", VERSION),
+                                                    },
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("set-check-updates-now")
+                                                .small()
+                                                .icon(lucide("refresh-cw"))
+                                                .label(if available_update.is_some() {
+                                                    st.pick("查看更新", "View Update")
+                                                } else {
+                                                    st.pick("立即检查更新", "Check Now")
+                                                })
+                                                .on_click({
+                                                    let ent = entity.clone();
+                                                    move |_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                        ent.update(cx, |app, cx| {
+                                                            app.check_for_updates_manual(
+                                                                window, cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                ),
                         )
                         // 4. 本地编辑器管理
                         .child(

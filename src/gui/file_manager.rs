@@ -57,6 +57,8 @@ impl MpfmApp {
         let s = Strings(self.lang);
 
         if self.tabs.is_empty() {
+            let quick_conns: Vec<crate::commands::types::ConnectionInfo> =
+                self.connections.iter().take(6).cloned().collect();
             return div()
                 .flex_1()
                 .h_full()
@@ -64,32 +66,121 @@ impl MpfmApp {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_4()
+                .gap_5()
                 .p_8()
-                .child(lucide("hard-drive").large().text_color(theme.primary))
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(s.welcome_title()),
-                )
-                .child(
-                    div()
-                        .max_w(px(460.0))
-                        .text_sm()
-                        .text_center()
-                        .text_color(theme.muted_foreground)
-                        .child(s.welcome_subtitle()),
-                )
                 .child(
                     div()
                         .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            img(super::app_icon_image())
+                                .size(px(68.0))
+                                .rounded_xl()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(s.welcome_title()),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(460.0))
+                                .text_sm()
+                                .text_center()
+                                .text_color(theme.muted_foreground)
+                                .child(s.welcome_subtitle()),
+                        ),
+                )
+                .when(!quick_conns.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w(px(560.0))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child(s.pick("快捷打开连接", "Quick Open")),
+                            )
+                            .child(div().flex().flex_wrap().gap_2().children(
+                                quick_conns.into_iter().enumerate().map(|(idx, conn)| {
+                                    let (icon_name, color) =
+                                        protocol_icon_and_color(&conn.protocol_type, theme);
+                                    let sub = super::app_view::connection_subtitle(&conn);
+                                    let cid = conn.id.clone();
+                                    div()
+                                        .id(("welcome-quick-conn", idx))
+                                        .w(px(274.0))
+                                        .p_3()
+                                        .rounded_xl()
+                                        .bg(theme.sidebar)
+                                        .border_1()
+                                        .border_color(theme.border.opacity(0.7))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .hover(|st| {
+                                            st.bg(theme.list_hover).border_color(theme.border)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_or_open_connection(&cid, window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(32.0))
+                                                .flex_shrink_0()
+                                                .rounded_lg()
+                                                .bg(color.opacity(0.14))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(lucide(icon_name).small().text_color(color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(conn.name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .truncate()
+                                                        .child(sub),
+                                                ),
+                                        )
+                                }),
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
                         .gap_2()
-                        .mt_2()
+                        .mt_1()
                         .child(
                             Button::new("welcome-add-conn")
                                 .primary()
+                                .small()
                                 .icon(lucide("plus"))
                                 .label(s.add_connection())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -97,7 +188,18 @@ impl MpfmApp {
                                 })),
                         )
                         .child(
+                            Button::new("welcome-cmd-k")
+                                .small()
+                                .icon(lucide("search"))
+                                .label(s.pick("命令面板 (⌘K)", "Command Palette (⌘K)"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_command_palette(window, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("welcome-import-conn")
+                                .ghost()
+                                .small()
                                 .icon(lucide("upload"))
                                 .label(s.import_connections())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -159,6 +261,7 @@ impl MpfmApp {
                     .unwrap_or(("globe", theme.muted_foreground));
 
                 let cid_click = tab.connection_id.clone();
+                let cid_middle = tab.connection_id.clone();
                 let cid_close = tab.connection_id.clone();
                 let cid_drop = tab.connection_id.clone();
                 let cid_ctx = tab.connection_id.clone();
@@ -205,6 +308,13 @@ impl MpfmApp {
                             );
                         },
                     ))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(&cid_middle, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_tab(&cid_click, window, cx);
                     }))
@@ -278,6 +388,8 @@ impl MpfmApp {
         let theme = cx.theme().clone();
         let s = Strings(self.lang);
         let at_root = tab.current_path == "/" || tab.current_path.is_empty();
+        let can_back = tab.can_go_back();
+        let can_forward = tab.can_go_forward();
         let hidden_sessions = tab.hidden_active_sessions();
         let selected_count = tab.selected_paths.len();
 
@@ -334,6 +446,32 @@ impl MpfmApp {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(
+                                Button::new("fm-back-btn")
+                                    .small()
+                                    .icon(lucide("arrow-left"))
+                                    .tooltip(s.pick(
+                                        "后退 (⌘[ / ⌥← / 鼠标侧键)",
+                                        "Back (⌘[ / ⌥← / Mouse Back)",
+                                    ))
+                                    .disabled(!can_back)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_active_tab_back(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fm-forward-btn")
+                                    .small()
+                                    .icon(lucide("arrow-right"))
+                                    .tooltip(s.pick(
+                                        "前进 (⌘] / ⌥→ / 鼠标侧键)",
+                                        "Forward (⌘] / ⌥→ / Mouse Forward)",
+                                    ))
+                                    .disabled(!can_forward)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_active_tab_forward(window, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("fm-root-btn")
                                     .small()
@@ -576,19 +714,19 @@ impl MpfmApp {
                         ),
                 )
             })
-            // 5. 文件表头
+            // 5. 文件表头（柔和低对比极细分隔线，与行间距对齐）
             .child(
                 div()
                     .h(px(32.0))
-                    .px_3()
-                    .bg(theme.table_head)
+                    .mx_2()
+                    .px_2()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border.opacity(0.6))
                     .flex()
                     .items_center()
-                    .text_xs()
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.table_head_foreground)
+                    .text_color(theme.muted_foreground)
                     .child(
                         div().w(px(32.0)).child(
                             Checkbox::new("fm-select-all-cb")
@@ -602,7 +740,7 @@ impl MpfmApp {
                     .child(div().flex_1().min_w(px(180.0)).child(s.name()))
                     .child(div().w(px(100.0)).text_right().pr_3().child(s.size()))
                     .child(div().w(px(140.0)).child(s.modified()))
-                    .child(div().w(px(270.0)).text_right().child(s.actions())),
+                    .child(div().w(px(160.0)).text_right().child(s.actions())),
             )
             // 6. 文件列表内容区
             .child(self.render_file_rows(&tab, cx))
@@ -651,7 +789,7 @@ impl MpfmApp {
             for part in tab.current_path.split('/').filter(|p| !p.is_empty()) {
                 acc.push('/');
                 acc.push_str(part);
-                out.push((part.to_string(), acc.clone()));
+                out.push((part.to_string(), format!("{}/", acc)));
             }
             out
         };
@@ -714,6 +852,27 @@ impl MpfmApp {
                                     s.pick("搜索", "Search"),
                                     tab.search_query
                                 )),
+                        )
+                    })
+                    .when(!tab.loading, |el| {
+                        let selected = tab.selected_paths.len();
+                        let count_label = if selected > 0 {
+                            match self.lang {
+                                Lang::Zh => format!("已选 {} / {} 项", selected, tab.total),
+                                Lang::En => format!("{} / {} selected", selected, tab.total),
+                            }
+                        } else {
+                            match self.lang {
+                                Lang::Zh => format!("共 {} 项", tab.total),
+                                Lang::En => format!("{} items", tab.total),
+                            }
+                        };
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .mr_2()
+                                .child(count_label),
                         )
                     })
                     .child(
@@ -850,11 +1009,15 @@ impl MpfmApp {
                 };
 
                 let row_bg = if checked {
-                    theme.table_active
-                } else if idx % 2 == 1 {
-                    theme.table_even
+                    theme.primary.opacity(0.08)
                 } else {
-                    theme.table
+                    theme.transparent
+                };
+
+                let (row_icon, row_icon_color) = if is_dir {
+                    ("folder", theme.warning)
+                } else {
+                    file_icon_and_color(&file_name, theme)
                 };
 
                 let ent_ctx = entity.clone();
@@ -868,14 +1031,17 @@ impl MpfmApp {
 
                 div()
                     .id(("fm-row", idx))
-                    .h(px(36.0))
-                    .px_3()
+                    .h(px(40.0))
+                    .flex_shrink_0()
+                    .mx_2()
+                    .px_2()
+                    .rounded_lg()
                     .bg(row_bg)
                     .border_b_1()
-                    .border_color(theme.table_row_border)
+                    .border_color(theme.border.opacity(0.35))
                     .flex()
                     .items_center()
-                    .hover(|st| st.bg(theme.table_hover))
+                    .hover(|st| st.bg(theme.list_hover.opacity(0.75)))
                     .on_drag(drag_payload, |payload, _, _, cx| {
                         cx.new(|_| RemoteFileDragPreview {
                             name: payload.file_name.clone(),
@@ -883,10 +1049,27 @@ impl MpfmApp {
                         })
                     })
                     .on_click(cx.listener({
+                        let cid = conn_id.clone();
                         let fp = file_path.clone();
+                        let fname = file_name.clone();
                         move |this, ev: &ClickEvent, window, cx| {
-                            if ev.click_count() >= 2 && is_dir && !is_self_dir {
-                                this.navigate_active_tab_to(normalize_remote_path(&fp), window, cx);
+                            if ev.click_count() >= 2 {
+                                if is_dir && !is_self_dir {
+                                    this.navigate_active_tab_to(
+                                        normalize_remote_path(&fp),
+                                        window,
+                                        cx,
+                                    );
+                                } else if !is_dir && previewable {
+                                    this.open_file_preview(
+                                        cid.clone(),
+                                        fp.clone(),
+                                        fname.clone(),
+                                        file_size,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                         }
                     }))
@@ -1183,21 +1366,24 @@ impl MpfmApp {
                                     .text_color(theme.muted_foreground.opacity(0.6)),
                             )
                             .child(
-                                lucide(if is_dir {
-                                    "folder"
-                                } else {
-                                    file_icon_name(&file_name)
-                                })
-                                .small()
-                                .text_color(if is_dir {
-                                    theme.warning
-                                } else {
-                                    theme.muted_foreground
-                                }),
+                                div()
+                                    .size(px(26.0))
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .bg(row_icon_color.opacity(0.13))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(lucide(row_icon).xsmall().text_color(row_icon_color)),
                             )
                             .child(
                                 div()
                                     .text_sm()
+                                    .font_weight(if is_dir {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(theme.foreground)
                                     .truncate()
                                     .child(file_name.clone()),
@@ -1239,7 +1425,7 @@ impl MpfmApp {
                     )
                     .child(
                         div()
-                            .w(px(270.0))
+                            .w(px(160.0))
                             .flex()
                             .items_center()
                             .justify_end()
@@ -1250,7 +1436,8 @@ impl MpfmApp {
                                     Button::new(("row-finish-edit", idx))
                                         .primary()
                                         .xsmall()
-                                        .label(s.finish_edit())
+                                        .icon(lucide("check"))
+                                        .tooltip(s.finish_edit())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.finish_edit_session_by_id(
                                                 sid.clone(),
@@ -1270,7 +1457,7 @@ impl MpfmApp {
                                         .ghost()
                                         .xsmall()
                                         .icon(lucide("pencil"))
-                                        .label(s.edit())
+                                        .tooltip(s.edit())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.start_edit_session_flow(
                                                 cid.clone(),
@@ -1535,18 +1722,65 @@ impl MpfmApp {
         }
     }
 
+    pub fn switch_active_tab_relative(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let current_idx = self
+            .active_tab_id
+            .as_deref()
+            .and_then(|id| self.tabs.iter().position(|t| t.connection_id == id))
+            .unwrap_or(0);
+        let len = self.tabs.len() as isize;
+        let next_idx = (current_idx as isize + delta).rem_euclid(len) as usize;
+        let next_id = self.tabs[next_idx].connection_id.clone();
+        self.activate_tab(&next_id, window, cx);
+    }
+
     pub fn navigate_active_tab_to(
         &mut self,
         path: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.navigate_active_tab_internal(path, true, window, cx);
+    }
+
+    pub fn navigate_active_tab_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.active_tab_mut().and_then(|t| t.go_back()) else {
+            return;
+        };
+        self.navigate_active_tab_internal(target, false, window, cx);
+    }
+
+    pub fn navigate_active_tab_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.active_tab_mut().and_then(|t| t.go_forward()) else {
+            return;
+        };
+        self.navigate_active_tab_internal(target, false, window, cx);
+    }
+
+    fn navigate_active_tab_internal(
+        &mut self,
+        path: String,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(cid) = self.active_tab_id.clone() else {
             return;
         };
-        let norm = normalize_remote_path(&path);
+        let norm = normalize_remote_dir_path(&path);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.connection_id == cid) {
             tab.current_path = norm.clone();
+            if record_history {
+                tab.push_history(norm.clone());
+            }
             tab.page = 0;
             tab.is_searching = false;
             tab.search_query.clear();
@@ -1567,7 +1801,7 @@ impl MpfmApp {
         self.navigate_active_tab_to(parent, window, cx);
     }
 
-    fn start_inline_path_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start_inline_path_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cur) = self.active_tab().map(|t| t.current_path.clone()) else {
             return;
         };
@@ -3107,19 +3341,24 @@ fn suggest_save_as_path(remote_path: &str) -> String {
     format!("{}.edit-{}", remote_path, ts)
 }
 
-fn file_icon_name(file_name: &str) -> &'static str {
+fn file_icon_and_color(
+    file_name: &str,
+    theme: &gpui_kit::component::Theme,
+) -> (&'static str, Hsla) {
     let ext = std::path::Path::new(file_name)
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tiff" | "tif" => "image",
-        "xlsx" | "xls" | "xlsm" | "xlsb" | "csv" | "tsv" => "file-spreadsheet",
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tiff" | "tif" => {
+            ("image", theme.magenta)
+        }
+        "xlsx" | "xls" | "xlsm" | "xlsb" | "csv" | "tsv" => ("file-spreadsheet", theme.success),
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "json"
-        | "yaml" | "yml" | "toml" | "html" | "css" | "sql" | "sh" => "file-code",
-        "zip" | "tar" | "gz" | "7z" | "rar" => "archive",
-        "txt" | "md" | "log" | "pdf" | "docx" | "doc" => "file-text",
-        _ => "file",
+        | "yaml" | "yml" | "toml" | "html" | "css" | "sql" | "sh" => ("file-code", theme.primary),
+        "zip" | "tar" | "gz" | "7z" | "rar" => ("archive", theme.warning),
+        "txt" | "md" | "log" | "pdf" | "docx" | "doc" => ("file-text", theme.info),
+        _ => ("file", theme.muted_foreground),
     }
 }

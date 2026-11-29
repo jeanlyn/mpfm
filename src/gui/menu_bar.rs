@@ -23,6 +23,7 @@ pub struct MenuBarSnapshot {
     pub transfer_summary: Option<String>,
     pub transfer_percent: Option<u8>,
     pub has_active_transfer: bool,
+    pub available_update: Option<String>,
 }
 
 impl Global for MenuBarSnapshot {}
@@ -59,8 +60,17 @@ pub fn install_app_menus(cx: &mut App) {
         );
     }
 
+    let update_menu_label = match &snap.available_update {
+        Some(ver) => match snap.lang {
+            Lang::Zh => format!("发现新版本 v{}...", ver),
+            Lang::En => format!("Update Available (v{})...", ver),
+        },
+        None => s.pick("检查更新...", "Check for Updates...").to_string(),
+    };
+
     let app_menu = Menu::new("MPFM").items([
         MenuItem::action(s.pick("关于 MPFM", "About MPFM"), AboutApp),
+        MenuItem::action(update_menu_label, CheckForUpdates),
         MenuItem::separator(),
         MenuItem::action(s.pick("偏好设置...", "Settings..."), OpenSettings),
         MenuItem::submenu(Menu::new(s.language()).items([
@@ -146,8 +156,14 @@ pub fn install_app_menus(cx: &mut App) {
     let view_menu = Menu::new(s.pick("视图", "View")).items([
         MenuItem::action(s.pick("显示/隐藏侧边栏", "Toggle Sidebar"), ToggleSidebar),
         MenuItem::separator(),
+        MenuItem::action(s.pick("后退", "Back"), NavigateBack),
+        MenuItem::action(s.pick("前进", "Forward"), NavigateForward),
         MenuItem::action(s.parent_dir(), NavigateUp),
         MenuItem::action(s.root_dir(), NavigateRoot),
+        MenuItem::action(s.pick("编辑路径", "Edit Path"), EditPath),
+        MenuItem::separator(),
+        MenuItem::action(s.pick("上一个标签页", "Previous Tab"), PreviousTab),
+        MenuItem::action(s.pick("下一个标签页", "Next Tab"), NextTab),
     ]);
 
     let window_menu = Menu::new(s.pick("窗口", "Window")).items([
@@ -422,6 +438,14 @@ fn build_tray_menu(cx: &mut App) -> Vec<MenuItem> {
 
     // 4. 快捷操作与偏好设置
     items.push(MenuItem::separator());
+    let tray_update_label = match &snap.available_update {
+        Some(ver) => match snap.lang {
+            Lang::Zh => format!("发现新版本 v{}...", ver),
+            Lang::En => format!("Update Available (v{})...", ver),
+        },
+        None => s.pick("检查更新...", "Check for Updates...").to_string(),
+    };
+    items.push(MenuItem::action(tray_update_label, CheckForUpdates));
     items.push(
         MenuItem::action(s.close_to_menu_bar(), ToggleCloseToMenuBar)
             .checked(snap.close_to_menu_bar),
@@ -468,7 +492,7 @@ fn build_tray_icon() -> gpui_tray::Result<TrayIcon> {
         }
     }
 
-    // 兜底：32x32 模板图标（文件夹轮廓）
+    // 兜底：32x32 模板图标
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
     for y in 6..26 {

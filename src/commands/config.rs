@@ -17,6 +17,10 @@ pub struct AppSettings {
     pub sidebar_collapsed: bool,
     #[serde(default = "default_true")]
     pub close_to_menu_bar: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_language() -> String {
@@ -38,6 +42,8 @@ impl Default for AppSettings {
             theme_mode: default_theme_mode(),
             sidebar_collapsed: false,
             close_to_menu_bar: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }

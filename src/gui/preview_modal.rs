@@ -9,10 +9,14 @@ use crate::commands::file;
 use super::app_view::MpfmApp;
 use super::i18n::{Lang, Strings};
 use super::models::format_bytes;
-use super::preview::{parse_preview_bytes, rebuild_rotated_image, PreviewData, PreviewModalState};
+use super::preview::{
+    excel_col_letter, parse_preview_bytes, rebuild_rotated_image, PreviewData, PreviewModalState,
+};
 use super::{lucide, spawn_tokio};
 
 const MAX_PREVIEW_BYTES: u64 = 5 * 1024 * 1024;
+const ROW_NUM_COL_WIDTH: f32 = 52.0;
+const DATA_COL_WIDTH: f32 = 160.0;
 
 impl MpfmApp {
     pub fn open_file_preview(
@@ -99,34 +103,42 @@ impl MpfmApp {
         let dl_fn = state.file_name.clone();
 
         div()
+            .id("preview-modal-backdrop")
             .absolute()
             .inset_0()
-            .bg(black().opacity(0.55))
+            .bg(black().opacity(0.48))
             .flex()
             .items_center()
             .justify_center()
             .p_6()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.preview = None;
+                cx.notify();
+            }))
             .child(
                 div()
-                    .w(px(960.0))
+                    .id("preview-modal-card")
+                    .w(px(1020.0))
                     .max_w_full()
-                    .h(px(680.0))
+                    .h(px(720.0))
                     .max_h_full()
-                    .rounded_lg()
+                    .rounded_xl()
                     .bg(theme.background)
                     .border_1()
                     .border_color(theme.border)
-                    .shadow_xl()
+                    .shadow_2xl()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     // 头部
                     .child(
                         div()
-                            .h(px(46.0))
+                            .h(px(50.0))
+                            .flex_shrink_0()
                             .px_4()
                             .border_b_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border.opacity(0.65))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -136,7 +148,18 @@ impl MpfmApp {
                                     .items_center()
                                     .gap_2()
                                     .min_w_0()
-                                    .child(lucide("eye").small().text_color(theme.primary))
+                                    .child(
+                                        div()
+                                            .size(px(26.0))
+                                            .rounded_md()
+                                            .bg(theme.primary.opacity(0.14))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                lucide("eye").xsmall().text_color(theme.primary),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .text_sm()
@@ -149,7 +172,7 @@ impl MpfmApp {
                                             div()
                                                 .px_2()
                                                 .py(px(1.0))
-                                                .rounded_sm()
+                                                .rounded_full()
                                                 .bg(theme.muted)
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
@@ -181,10 +204,12 @@ impl MpfmApp {
                     // 底部操作栏
                     .child(
                         div()
-                            .h(px(48.0))
+                            .h(px(50.0))
+                            .flex_shrink_0()
                             .px_4()
                             .border_t_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border.opacity(0.65))
+                            .bg(theme.sidebar)
                             .flex()
                             .items_center()
                             .justify_end()
@@ -253,15 +278,41 @@ impl MpfmApp {
         };
 
         match data {
-            PreviewData::Text { text } => div()
-                .id("preview-text-scroll")
+            PreviewData::Text { text, encoding } => div()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .p_4()
-                .font_family(theme.mono_font_family.clone())
-                .text_xs()
-                .child(text.clone())
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .px_4()
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.5))
+                        .bg(theme.sidebar)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(s.pick("纯文本预览", "Plain Text"))
+                        .child(format!("{}: {}", s.pick("编码", "Encoding"), encoding)),
+                )
+                .child(
+                    div()
+                        .id("preview-text-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(
+                            div()
+                                .p_4()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .child(text.clone()),
+                        ),
+                )
                 .into_any_element(),
 
             PreviewData::Json {
@@ -283,10 +334,12 @@ impl MpfmApp {
                     .flex_col()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_4()
                             .py_2()
                             .border_b_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border.opacity(0.6))
+                            .bg(theme.sidebar)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -355,10 +408,13 @@ impl MpfmApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .p_4()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .child(shown),
+                            .child(
+                                div()
+                                    .p_4()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .child(shown),
+                            ),
                     )
                     .into_any_element()
             }
@@ -379,11 +435,12 @@ impl MpfmApp {
                     .flex_col()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_4()
                             .py_2()
                             .border_b_1()
-                            .border_color(theme.border)
-                            .bg(theme.muted.opacity(0.4))
+                            .border_color(theme.border.opacity(0.6))
+                            .bg(theme.sidebar)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -400,24 +457,34 @@ impl MpfmApp {
                             .id("preview-code-scroll")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scrollbar()
-                            .p_3()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .children(preview_lines.into_iter().map(|(ln, content)| {
+                            .overflow_scrollbar()
+                            .child(
                                 div()
                                     .flex()
-                                    .gap_3()
-                                    .py(px(1.0))
-                                    .child(
+                                    .flex_col()
+                                    .flex_shrink_0()
+                                    .p_3()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .children(preview_lines.into_iter().map(|(ln, content)| {
                                         div()
-                                            .w(px(44.0))
-                                            .text_right()
-                                            .text_color(theme.muted_foreground.opacity(0.7))
-                                            .child(ln.to_string()),
-                                    )
-                                    .child(div().flex_1().child(content))
-                            })),
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .gap_3()
+                                            .py(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w(px(44.0))
+                                                    .flex_shrink_0()
+                                                    .text_right()
+                                                    .text_color(
+                                                        theme.muted_foreground.opacity(0.65),
+                                                    )
+                                                    .child(ln.to_string()),
+                                            )
+                                            .child(div().whitespace_nowrap().child(content))
+                                    })),
+                            ),
                     )
                     .into_any_element()
             }
@@ -454,10 +521,12 @@ impl MpfmApp {
                     .flex_col()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_4()
                             .py_2()
                             .border_b_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border.opacity(0.6))
+                            .bg(theme.sidebar)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -538,6 +607,9 @@ impl MpfmApp {
                     .into_any_element()
             }
 
+            // 修复版 Excel / CSV 表格预览：
+            // 1. 内层非压缩容器显式声明总宽度，防止多列/多行被 flexbox 压扁重叠
+            // 2. 每行固定 32px + flex_shrink_0()，带行号与 A/B/C 列标
             PreviewData::Spreadsheet {
                 sheets,
                 active_sheet,
@@ -553,6 +625,8 @@ impl MpfmApp {
                 let end = (start + *page_size).min(total_rows);
                 let page_rows = sheet.rows[start..end].to_vec();
                 let headers = sheet.headers.clone();
+                let col_count = sheet.col_count.max(headers.len()).max(1);
+                let table_width = ROW_NUM_COL_WIDTH + (col_count as f32) * DATA_COL_WIDTH;
                 let truncated = sheet.truncated;
 
                 div()
@@ -563,11 +637,14 @@ impl MpfmApp {
                     .when(sheets.len() > 1, |el| {
                         el.child(
                             div()
+                                .flex_shrink_0()
                                 .px_4()
                                 .py_2()
                                 .border_b_1()
-                                .border_color(theme.border)
+                                .border_color(theme.border.opacity(0.6))
+                                .bg(theme.sidebar)
                                 .flex()
+                                .items_center()
                                 .gap_1()
                                 .children(sheets.iter().enumerate().map(|(i, sh)| {
                                     Button::new(("sheet-tab", i))
@@ -601,67 +678,188 @@ impl MpfmApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_scrollbar()
-                            .p_3()
-                            .flex()
-                            .flex_col()
                             .child(
                                 div()
+                                    .w(px(table_width))
                                     .flex()
-                                    .bg(theme.table_head)
-                                    .border_b_1()
-                                    .border_color(theme.border)
-                                    .children(headers.into_iter().map(|h| {
+                                    .flex_col()
+                                    .flex_shrink_0()
+                                    // 列标行 (A, B, C...)
+                                    .child(
                                         div()
-                                            .w(px(140.0))
+                                            .h(px(26.0))
                                             .flex_shrink_0()
-                                            .px_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(h)
-                                    })),
-                            )
-                            .children(page_rows.into_iter().enumerate().map(|(r_i, row)| {
-                                div()
-                                    .flex()
-                                    .bg(if r_i % 2 == 1 {
-                                        theme.table_even
-                                    } else {
-                                        theme.table
-                                    })
-                                    .border_b_1()
-                                    .border_color(theme.table_row_border)
-                                    .children(row.into_iter().map(|cell| {
+                                            .flex()
+                                            .items_center()
+                                            .bg(theme.sidebar)
+                                            .border_b_1()
+                                            .border_color(theme.border.opacity(0.65))
+                                            .child(
+                                                div()
+                                                    .w(px(ROW_NUM_COL_WIDTH))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .border_r_1()
+                                                    .border_color(theme.border.opacity(0.5))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("#"),
+                                            )
+                                            .children((0..col_count).map(|c_idx| {
+                                                div()
+                                                    .w(px(DATA_COL_WIDTH))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .border_r_1()
+                                                    .border_color(theme.border.opacity(0.45))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(excel_col_letter(c_idx))
+                                            })),
+                                    )
+                                    // 首行表头
+                                    .child(
                                         div()
-                                            .w(px(140.0))
+                                            .h(px(34.0))
                                             .flex_shrink_0()
-                                            .px_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .truncate()
-                                            .child(cell)
-                                    }))
-                            })),
+                                            .flex()
+                                            .items_center()
+                                            .bg(theme.table_head)
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div()
+                                                    .w(px(ROW_NUM_COL_WIDTH))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .border_r_1()
+                                                    .border_color(theme.border.opacity(0.5))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("1"),
+                                            )
+                                            .children(headers.into_iter().map(|h| {
+                                                div()
+                                                    .w(px(DATA_COL_WIDTH))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .px_3()
+                                                    .border_r_1()
+                                                    .border_color(theme.border.opacity(0.45))
+                                                    .flex()
+                                                    .items_center()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(h),
+                                                    )
+                                            })),
+                                    )
+                                    // 数据行（每行固定 32px 且 flex_shrink_0，杜绝压扁重叠）
+                                    .children(page_rows.into_iter().enumerate().map(
+                                        |(r_i, row)| {
+                                            let row_number = start + r_i + 2;
+                                            div()
+                                                .h(px(32.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .bg(if r_i % 2 == 1 {
+                                                    theme.muted.opacity(0.22)
+                                                } else {
+                                                    theme.background
+                                                })
+                                                .border_b_1()
+                                                .border_color(theme.border.opacity(0.45))
+                                                .child(
+                                                    div()
+                                                        .w(px(ROW_NUM_COL_WIDTH))
+                                                        .h_full()
+                                                        .flex_shrink_0()
+                                                        .bg(theme.sidebar.opacity(0.6))
+                                                        .border_r_1()
+                                                        .border_color(theme.border.opacity(0.45))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(row_number.to_string()),
+                                                )
+                                                .children(row.into_iter().map(|cell| {
+                                                    div()
+                                                        .w(px(DATA_COL_WIDTH))
+                                                        .h_full()
+                                                        .flex_shrink_0()
+                                                        .px_3()
+                                                        .border_r_1()
+                                                        .border_color(theme.border.opacity(0.35))
+                                                        .flex()
+                                                        .items_center()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .text_xs()
+                                                                .text_color(theme.foreground)
+                                                                .truncate()
+                                                                .child(cell),
+                                                        )
+                                                }))
+                                        },
+                                    )),
+                            ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_4()
                             .py_2()
                             .border_t_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border.opacity(0.6))
+                            .bg(theme.sidebar)
                             .flex()
                             .items_center()
                             .justify_between()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "Page {} / {} · {} rows{}",
-                                cur_page + 1,
-                                total_pages,
-                                total_rows,
-                                if truncated { " (max 1000)" } else { "" }
-                            ))
+                            .child(match self.lang {
+                                Lang::Zh => format!(
+                                    "第 {} / {} 页 · 共 {} 行 × {} 列{}",
+                                    cur_page + 1,
+                                    total_pages,
+                                    total_rows,
+                                    col_count,
+                                    if truncated {
+                                        "（已截取前 1000 行）"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                Lang::En => format!(
+                                    "Page {} / {} · {} rows × {} cols{}",
+                                    cur_page + 1,
+                                    total_pages,
+                                    total_rows,
+                                    col_count,
+                                    if truncated { " (first 1000 rows)" } else { "" }
+                                ),
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -712,22 +910,30 @@ impl MpfmApp {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .p_5()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .when_some(notice.clone(), |el, note| {
-                    el.child(
-                        div()
-                            .p_3()
-                            .rounded_md()
-                            .bg(theme.warning.opacity(0.15))
-                            .text_color(theme.warning)
-                            .text_xs()
-                            .child(note),
-                    )
-                })
-                .children(paragraphs.iter().map(|p| div().text_sm().child(p.clone())))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .p_6()
+                        .gap_3()
+                        .when_some(notice.clone(), |el, note| {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme.warning.opacity(0.14))
+                                    .text_color(theme.warning)
+                                    .text_xs()
+                                    .child(note),
+                            )
+                        })
+                        .children(
+                            paragraphs
+                                .iter()
+                                .map(|p| div().flex_shrink_0().text_sm().child(p.clone())),
+                        ),
+                )
                 .into_any_element(),
 
             PreviewData::Pdf {

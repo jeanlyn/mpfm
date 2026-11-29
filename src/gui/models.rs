@@ -165,6 +165,8 @@ pub enum PaginationMode {
 pub struct FileTabState {
     pub connection_id: String,
     pub current_path: String,
+    pub history: Vec<String>,
+    pub history_index: usize,
     pub files: Vec<FileInfo>,
     pub total: usize,
     pub page: usize,
@@ -184,6 +186,8 @@ impl FileTabState {
         Self {
             connection_id,
             current_path: "/".to_string(),
+            history: vec!["/".to_string()],
+            history_index: 0,
             files: Vec::new(),
             total: 0,
             page: 0,
@@ -197,6 +201,44 @@ impl FileTabState {
             active_sessions: Vec::new(),
             path_editing: false,
         }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+
+    pub fn push_history(&mut self, path: String) {
+        if self.history.get(self.history_index).map(String::as_str) == Some(path.as_str()) {
+            return;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(path);
+        self.history_index = self.history.len() - 1;
+    }
+
+    pub fn go_back(&mut self) -> Option<String> {
+        if self.history_index == 0 {
+            return None;
+        }
+        self.history_index -= 1;
+        self.history.get(self.history_index).cloned()
+    }
+
+    pub fn go_forward(&mut self) -> Option<String> {
+        if self.history_index + 1 >= self.history.len() {
+            return None;
+        }
+        self.history_index += 1;
+        self.history.get(self.history_index).cloned()
+    }
+
+    pub fn reset_history(&mut self) {
+        self.history = vec!["/".to_string()];
+        self.history_index = 0;
     }
 
     pub fn active_session_for_path(&self, path: &str) -> Option<&EditSessionResult> {
@@ -229,6 +271,17 @@ pub fn normalize_remote_path(path: &str) -> String {
     format!("/{}", stripped)
 }
 
+/// 将目录路径规范化为带前后斜杠的格式（根目录为 `/`，子目录为 `/a/b/`），
+/// 确保 S3 / OpenDAL 列举目录始终使用正确的目录前缀。
+pub fn normalize_remote_dir_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}/", trimmed)
+    }
+}
+
 pub fn join_remote_path(base: &str, name: &str) -> String {
     let base = base.trim();
     let name = name.trim().trim_start_matches('/');
@@ -240,19 +293,13 @@ pub fn join_remote_path(base: &str, name: &str) -> String {
 }
 
 pub fn parent_remote_path(path: &str) -> String {
-    let trimmed = path.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "/" {
+    let trimmed = path.trim().trim_matches('/');
+    if trimmed.is_empty() {
         return "/".to_string();
     }
     match trimmed.rsplit_once('/') {
-        Some(("", _)) | None => "/".to_string(),
-        Some((parent, _)) => {
-            if parent.starts_with('/') {
-                parent.to_string()
-            } else {
-                format!("/{}", parent)
-            }
-        }
+        None | Some(("", _)) => "/".to_string(),
+        Some((parent, _)) => format!("/{}/", parent),
     }
 }
 
@@ -510,4 +557,56 @@ pub fn is_self_referential_dir_entry(entry: &FileInfo, current_path: &str) -> bo
     let norm_entry = entry.path.trim_matches('/');
     let norm_cur = current_path.trim_matches('/');
     !norm_cur.is_empty() && norm_entry == norm_cur
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_history_supports_back_forward_branch_and_reset() {
+        let mut tab = FileTabState::new("conn-1".to_string());
+        assert!(!tab.can_go_back());
+        assert!(!tab.can_go_forward());
+
+        tab.push_history("/a/".to_string());
+        tab.push_history("/a/".to_string()); // duplicate ignored
+        tab.push_history("/a/b/".to_string());
+        assert!(tab.can_go_back());
+        assert!(!tab.can_go_forward());
+
+        assert_eq!(tab.go_back().as_deref(), Some("/a/"));
+        assert!(tab.can_go_back());
+        assert!(tab.can_go_forward());
+
+        assert_eq!(tab.go_back().as_deref(), Some("/"));
+        assert!(!tab.can_go_back());
+        assert!(tab.can_go_forward());
+        assert_eq!(tab.go_back(), None);
+
+        assert_eq!(tab.go_forward().as_deref(), Some("/a/"));
+        // Navigating to a new path truncates stale forward history
+        tab.push_history("/c/".to_string());
+        assert!(!tab.can_go_forward());
+        assert_eq!(tab.go_back().as_deref(), Some("/a/"));
+        assert_eq!(tab.go_forward().as_deref(), Some("/c/"));
+
+        tab.reset_history();
+        assert!(!tab.can_go_back());
+        assert!(!tab.can_go_forward());
+        assert_eq!(tab.history, vec!["/".to_string()]);
+    }
+
+    #[test]
+    fn remote_dir_path_and_parent_normalize_consistently() {
+        assert_eq!(normalize_remote_dir_path(""), "/");
+        assert_eq!(normalize_remote_dir_path("/"), "/");
+        assert_eq!(normalize_remote_dir_path("docs/2026"), "/docs/2026/");
+        assert_eq!(normalize_remote_dir_path("/docs/2026/"), "/docs/2026/");
+
+        assert_eq!(parent_remote_path("/"), "/");
+        assert_eq!(parent_remote_path("/docs/"), "/");
+        assert_eq!(parent_remote_path("/docs/2026/"), "/docs/");
+        assert_eq!(parent_remote_path("/docs/2026/q1"), "/docs/2026/");
+    }
 }

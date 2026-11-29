@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use calamine::{open_workbook_auto_from_rs, Reader};
+use calamine::{open_workbook_auto_from_rs, Data, Reader};
 use gpui_kit::{Image, ImageFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub struct SpreadsheetSheet {
     pub name: String,
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    pub col_count: usize,
     pub truncated: bool,
 }
 
@@ -29,6 +30,7 @@ pub struct SpreadsheetSheet {
 pub enum PreviewData {
     Text {
         text: String,
+        encoding: String,
     },
     Json {
         raw: String,
@@ -75,6 +77,98 @@ pub struct PreviewModalState {
     pub loading: bool,
     pub error: Option<String>,
     pub data: Option<PreviewData>,
+}
+
+/// 智能解码文本字节：
+/// 1. 优先识别 UTF-8 / UTF-16LE / UTF-16BE BOM
+/// 2. 尝试严格 UTF-8
+/// 3. 回退到 GB18030（兼容中文 Windows/Excel 导出的 GBK/GB2312 文本与 CSV）
+pub fn decode_text_smart(bytes: &[u8]) -> (String, &'static str) {
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (cow, _, _) = enc.decode(&bytes[bom_len..]);
+        return (cow.into_owned(), enc.name());
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return (utf8.to_string(), "UTF-8");
+    }
+    let (cow, _, had_errors) = encoding_rs::GB18030.decode(bytes);
+    if !had_errors {
+        return (cow.into_owned(), "GB18030");
+    }
+    (String::from_utf8_lossy(bytes).into_owned(), "UTF-8 (lossy)")
+}
+
+/// 清理表格单元格内的换行/制表符，避免单行表格高度错乱或文字重叠
+pub fn sanitize_cell_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            c if c.is_control() => {}
+            c => {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 将 calamine `Data` 单元格格式化为清晰可读的字符串（正确格式化日期与整数浮点）
+pub fn format_excel_cell(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => sanitize_cell_text(s),
+        Data::Int(i) => i.to_string(),
+        Data::Float(f) => {
+            if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
+                format!("{:.0}", f)
+            } else {
+                // 避免 IEEE-754 浮点尾数噪点（如 12.300000000000001）
+                let rounded = (f * 1e10).round() / 1e10;
+                format!("{}", rounded)
+            }
+        }
+        Data::Bool(b) => {
+            if *b {
+                "TRUE".to_string()
+            } else {
+                "FALSE".to_string()
+            }
+        }
+        Data::DateTime(dt) => {
+            if let Some(naive) = dt.as_datetime() {
+                if naive.time() == chrono::NaiveTime::MIN {
+                    naive.format("%Y-%m-%d").to_string()
+                } else {
+                    naive.format("%Y-%m-%d %H:%M:%S").to_string()
+                }
+            } else {
+                dt.to_string()
+            }
+        }
+        Data::DateTimeIso(s) | Data::DurationIso(s) => sanitize_cell_text(s),
+        Data::Error(e) => format!("#{:?}", e),
+    }
+}
+
+/// 生成 Excel 列标：0 -> A, 25 -> Z, 26 -> AA
+pub fn excel_col_letter(mut idx: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (idx % 26) as u8) as char);
+        if idx < 26 {
+            break;
+        }
+        idx = idx / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
 }
 
 pub fn detect_preview_kind(file_name: &str) -> PreviewKind {
@@ -155,13 +249,14 @@ pub fn language_label(file_name: &str) -> String {
 pub fn parse_preview_bytes(file_name: &str, bytes: Vec<u8>) -> Result<PreviewData, String> {
     match detect_preview_kind(file_name) {
         PreviewKind::Text => {
-            let text = String::from_utf8(bytes)
-                .map_err(|_| "文件不是有效的 UTF-8 文本格式".to_string())?;
-            Ok(PreviewData::Text { text })
+            let (text, enc) = decode_text_smart(&bytes);
+            Ok(PreviewData::Text {
+                text,
+                encoding: enc.to_string(),
+            })
         }
         PreviewKind::Json => {
-            let raw = String::from_utf8(bytes)
-                .map_err(|_| "JSON 文件不是有效的 UTF-8 格式".to_string())?;
+            let (raw, _) = decode_text_smart(&bytes);
             match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(val) => {
                     let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.clone());
@@ -181,8 +276,7 @@ pub fn parse_preview_bytes(file_name: &str, bytes: Vec<u8>) -> Result<PreviewDat
             }
         }
         PreviewKind::Code => {
-            let text = String::from_utf8(bytes)
-                .map_err(|_| "代码文件不是有效的 UTF-8 格式".to_string())?;
+            let (text, _) = decode_text_smart(&bytes);
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
             Ok(PreviewData::Code {
                 language: language_label(file_name),
@@ -221,7 +315,6 @@ fn parse_image_preview(file_name: &str, bytes: Vec<u8>) -> Result<PreviewData, S
     let width = decoded.width();
     let height = decoded.height();
 
-    // 统一转为 PNG 供 GPUI 安全渲染（兼容 bmp/ico/tiff 等所有格式）
     let png_bytes = encode_png(&decoded)?;
     let display_image = Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes));
 
@@ -266,6 +359,55 @@ fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
     Ok(buf.into_inner())
 }
 
+fn parse_csv_bytes(file_name: &str, bytes: &[u8], delimiter: u8) -> Result<PreviewData, String> {
+    const MAX_ROWS: usize = 1000;
+    let (decoded_text, _) = decode_text_smart(bytes);
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(decoded_text.as_bytes());
+
+    let mut all_rows: Vec<Vec<String>> = Vec::new();
+    let mut truncated = false;
+    let mut max_cols = 0usize;
+    for result in reader.records() {
+        if all_rows.len() > MAX_ROWS {
+            truncated = true;
+            break;
+        }
+        if let Ok(record) = result {
+            let row: Vec<String> = record.iter().map(sanitize_cell_text).collect();
+            max_cols = max_cols.max(row.len());
+            all_rows.push(row);
+        }
+    }
+
+    let (mut headers, mut rows) = if all_rows.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let h = all_rows.remove(0);
+        (h, all_rows)
+    };
+    headers.resize(max_cols, String::new());
+    for r in &mut rows {
+        r.resize(max_cols, String::new());
+    }
+
+    Ok(PreviewData::Spreadsheet {
+        sheets: vec![SpreadsheetSheet {
+            name: file_name.to_string(),
+            headers,
+            rows,
+            col_count: max_cols,
+            truncated,
+        }],
+        active_sheet: 0,
+        page: 0,
+        page_size: 50,
+    })
+}
+
 fn parse_spreadsheet_preview(file_name: &str, bytes: &[u8]) -> Result<PreviewData, String> {
     const MAX_SHEETS: usize = 5;
     const MAX_ROWS: usize = 1000;
@@ -278,44 +420,29 @@ fn parse_spreadsheet_preview(file_name: &str, bytes: &[u8]) -> Result<PreviewDat
 
     if ext == "csv" || ext == "tsv" {
         let delimiter = if ext == "tsv" { b'\t' } else { b',' };
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(delimiter)
-            .flexible(true)
-            .has_headers(false)
-            .from_reader(Cursor::new(bytes));
-
-        let mut all_rows: Vec<Vec<String>> = Vec::new();
-        let mut truncated = false;
-        for result in reader.records() {
-            if all_rows.len() > MAX_ROWS {
-                truncated = true;
-                break;
-            }
-            if let Ok(record) = result {
-                all_rows.push(record.iter().map(str::to_string).collect());
-            }
-        }
-        let (headers, rows) = if all_rows.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            let h = all_rows.remove(0);
-            (h, all_rows)
-        };
-        return Ok(PreviewData::Spreadsheet {
-            sheets: vec![SpreadsheetSheet {
-                name: file_name.to_string(),
-                headers,
-                rows,
-                truncated,
-            }],
-            active_sheet: 0,
-            page: 0,
-            page_size: 50,
-        });
+        return parse_csv_bytes(file_name, bytes, delimiter);
     }
 
-    let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))
-        .map_err(|e| format!("解析 Excel 文件失败: {}", e))?;
+    // 某些业务系统导出的 `.xls`/`.xlsx` 实际上是 CSV/TSV 文本：若 calamine 识别失败则自动回退 CSV 解析
+    let mut workbook = match open_workbook_auto_from_rs(Cursor::new(bytes)) {
+        Ok(wb) => wb,
+        Err(err) => {
+            if !bytes.starts_with(b"PK") && !bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+                let delim = if bytes.iter().take(1024).filter(|&&b| b == b'\t').count()
+                    > bytes.iter().take(1024).filter(|&&b| b == b',').count()
+                {
+                    b'\t'
+                } else {
+                    b','
+                };
+                if let Ok(csv_data) = parse_csv_bytes(file_name, bytes, delim) {
+                    return Ok(csv_data);
+                }
+            }
+            return Err(format!("解析 Excel 文件失败: {}", err));
+        }
+    };
+
     let sheet_names: Vec<String> = workbook
         .sheet_names()
         .into_iter()
@@ -327,23 +454,31 @@ fn parse_spreadsheet_preview(file_name: &str, bytes: &[u8]) -> Result<PreviewDat
         if let Ok(range) = workbook.worksheet_range(&name) {
             let mut all_rows: Vec<Vec<String>> = Vec::new();
             let mut truncated = false;
+            let mut max_cols = 0usize;
             for row in range.rows() {
                 if all_rows.len() > MAX_ROWS {
                     truncated = true;
                     break;
                 }
-                all_rows.push(row.iter().map(|cell| cell.to_string()).collect());
+                let formatted: Vec<String> = row.iter().map(format_excel_cell).collect();
+                max_cols = max_cols.max(formatted.len());
+                all_rows.push(formatted);
             }
-            let (headers, rows) = if all_rows.is_empty() {
+            let (mut headers, mut rows) = if all_rows.is_empty() {
                 (Vec::new(), Vec::new())
             } else {
                 let h = all_rows.remove(0);
                 (h, all_rows)
             };
+            headers.resize(max_cols, String::new());
+            for r in &mut rows {
+                r.resize(max_cols, String::new());
+            }
             sheets.push(SpreadsheetSheet {
                 name,
                 headers,
                 rows,
+                col_count: max_cols,
                 truncated,
             });
         }
@@ -421,7 +556,6 @@ fn parse_word_preview(file_name: &str, bytes: &[u8]) -> Result<PreviewData, Stri
 }
 
 fn parse_pdf_preview(file_name: &str, bytes: &[u8]) -> Result<PreviewData, String> {
-    // 估算页数：扫描 "/Type /Page"（排除 "/Type /Pages"）
     let text_lossy = String::from_utf8_lossy(bytes);
     let mut page_count = 0usize;
     for part in text_lossy.split("/Type") {
@@ -433,7 +567,6 @@ fn parse_pdf_preview(file_name: &str, bytes: &[u8]) -> Result<PreviewData, Strin
         }
     }
 
-    // 写入临时文件以支持“用系统预览打开”
     let safe_name: String = file_name
         .chars()
         .map(|c| {
@@ -454,4 +587,34 @@ fn parse_pdf_preview(file_name: &str, bytes: &[u8]) -> Result<PreviewData, Strin
         page_estimate: (page_count > 0).then_some(page_count),
         temp_path: saved,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_gb18030_csv_without_mojibake() {
+        let (encoded, _, _) = encoding_rs::GB18030.encode("姓名,城市\n张三,北京\n");
+        let parsed = parse_spreadsheet_preview("demo.csv", &encoded).unwrap();
+        match parsed {
+            PreviewData::Spreadsheet { sheets, .. } => {
+                assert_eq!(sheets[0].headers, vec!["姓名", "城市"]);
+                assert_eq!(sheets[0].rows[0], vec!["张三", "北京"]);
+            }
+            _ => panic!("expected spreadsheet"),
+        }
+    }
+
+    #[test]
+    fn formats_excel_column_letters_and_cells_cleanly() {
+        assert_eq!(excel_col_letter(0), "A");
+        assert_eq!(excel_col_letter(25), "Z");
+        assert_eq!(excel_col_letter(26), "AA");
+        assert_eq!(format_excel_cell(&Data::Float(42.0)), "42");
+        assert_eq!(
+            sanitize_cell_text("第一行\r\n第二行\t第三列"),
+            "第一行 第二行 第三列"
+        );
+    }
 }

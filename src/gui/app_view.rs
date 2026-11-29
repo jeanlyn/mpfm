@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,12 +15,13 @@ use crate::commands::config::{
 use crate::commands::connection;
 use crate::commands::editor::{self, DetectedEditor, EditSessionResult};
 use crate::commands::types::ConnectionInfo;
-use crate::VERSION;
 
 use super::i18n::{Lang, Strings};
 use super::menu_bar::{sync_menus_and_tray, MenuBarSnapshot};
 use super::models::*;
 use super::preview::PreviewModalState;
+use super::sidebar::protocol_icon_and_color;
+use super::updater_ui::AppUpdateState;
 use super::{apply_theme_mode, lucide, spawn_tokio, MainWindowState};
 
 pub struct MpfmApp {
@@ -38,6 +40,11 @@ pub struct MpfmApp {
     pub batch_conflict: Option<BatchConflictModalState>,
     pub edit_conflict: Option<EditConflictModalState>,
     pub preview: Option<PreviewModalState>,
+    pub update_state: AppUpdateState,
+    pub update_modal_open: bool,
+    pub command_palette_open: bool,
+    pub command_palette_input: Entity<InputState>,
+    pub sidebar_filter_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
     pub path_input: Entity<InputState>,
     pub edit_conflict_save_as_input: Entity<InputState>,
@@ -53,6 +60,17 @@ impl MpfmApp {
             InputState::new(window, cx)
                 .placeholder(s.search_placeholder())
                 .clean_on_escape()
+        });
+        let sidebar_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(s.pick("筛选连接...", "Filter connections..."))
+                .clean_on_escape()
+        });
+        let command_palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(s.pick(
+                "搜索连接、编辑会话或快捷命令...",
+                "Search connections, sessions, or commands...",
+            ))
         });
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder("/"));
         let edit_conflict_save_as_input = cx.new(|cx| InputState::new(window, cx));
@@ -74,6 +92,47 @@ impl MpfmApp {
                                 this.clear_search(window, cx);
                             }
                         }
+                    }
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &sidebar_filter_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &command_palette_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let q = state.read(cx).value().trim().to_lowercase();
+                    if let Some(conn) = this
+                        .connections
+                        .iter()
+                        .find(|c| {
+                            q.is_empty()
+                                || c.name.to_lowercase().contains(&q)
+                                || c.protocol_type.to_lowercase().contains(&q)
+                                || c.config
+                                    .get("bucket")
+                                    .map(|b| b.to_lowercase().contains(&q))
+                                    .unwrap_or(false)
+                        })
+                        .cloned()
+                    {
+                        this.command_palette_open = false;
+                        this.select_or_open_connection(&conn.id, window, cx);
                     }
                 }
                 _ => {}
@@ -114,22 +173,62 @@ impl MpfmApp {
             batch_conflict: None,
             edit_conflict: None,
             preview: None,
+            update_state: AppUpdateState::Idle,
+            update_modal_open: false,
+            command_palette_open: false,
+            command_palette_input,
+            sidebar_filter_input,
             search_input,
             path_input,
             edit_conflict_save_as_input,
             _subscriptions: subscriptions,
         };
 
-        // 初始同步加载配置、编辑器和连接
         app.load_initial_data(window, cx);
+        app.schedule_startup_update_check(window, cx);
         app
     }
 
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette_open = !self.command_palette_open;
+        if self.command_palette_open {
+            self.command_palette_input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn close_top_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.command_palette_open = false;
+            cx.notify();
+        } else if self.update_modal_open {
+            if !matches!(self.update_state, AppUpdateState::Installing { .. }) {
+                self.update_modal_open = false;
+                cx.notify();
+            }
+        } else if self.preview.is_some() {
+            self.preview = None;
+            cx.notify();
+        } else if self.batch_conflict.is_some() {
+            self.batch_conflict = None;
+            cx.notify();
+        } else if self.edit_conflict.is_some() {
+            self.edit_conflict = None;
+            cx.notify();
+        } else if let Some(tab) = self.active_tab_mut() {
+            if tab.path_editing {
+                tab.path_editing = false;
+                cx.notify();
+            }
+        }
+    }
+
     fn load_initial_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. 加载编辑器设置与已配置的本地编辑器
         self.load_editor_settings_and_detect();
 
-        // 2. 异步加载连接列表、分组与恢复编辑会话
         let rx_conns = spawn_tokio(async { connection::get_connections().await });
         let rx_sessions = spawn_tokio(async { editor::list_edit_sessions(None).await });
 
@@ -168,7 +267,6 @@ impl MpfmApp {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        // 按保存顺序排列，未在 editor_order 中的附加到末尾
         let mut order_map: HashMap<&str, usize> = HashMap::new();
         for (idx, id) in saved.editor_order.iter().enumerate() {
             order_map.insert(id.as_str(), idx);
@@ -221,14 +319,12 @@ impl MpfmApp {
         let all_ids: Vec<String> = self.connections.iter().map(|c| c.id.clone()).collect();
         let valid_set: HashSet<&str> = all_ids.iter().map(String::as_str).collect();
 
-        // 清理已删除连接 ID
         for group in &mut parsed {
             group
                 .connection_ids
                 .retain(|id| valid_set.contains(id.as_str()));
         }
 
-        // 确保 default 分组存在且始终镜像所有连接
         if let Some(default_group) = parsed.iter_mut().find(|g| g.id == "default") {
             default_group.connection_ids = all_ids;
         } else {
@@ -278,6 +374,7 @@ impl MpfmApp {
             transfer_summary,
             transfer_percent,
             has_active_transfer,
+            available_update: self.available_update_version().map(str::to_string),
         });
         sync_menus_and_tray(cx);
     }
@@ -350,6 +447,7 @@ impl MpfmApp {
         window.push_notification(Notification::error(msg), cx);
     }
 
+    /// Codex / Linear 风格集成式顶部栏：左侧品牌与侧边栏开关 + 居中 `⌘K` 快捷命令胶囊 + 右侧状态与工具
     pub fn render_title_bar(
         &self,
         _window: &mut Window,
@@ -357,34 +455,67 @@ impl MpfmApp {
     ) -> impl IntoElement {
         let s = Strings(self.lang);
         let theme = cx.theme();
-        let active_conn_label = self
+        let active_conn = self
             .active_tab_id
             .as_deref()
-            .and_then(|id| self.connection_by_id(id))
-            .map(|c| {
-                if c.protocol_type == "s3" {
-                    if let Some(bucket) = c.config.get("bucket").filter(|b| !b.is_empty()) {
-                        return format!("{} · {}", c.name, bucket);
-                    }
+            .and_then(|id| self.connection_by_id(id));
+
+        let active_conn_badge = active_conn.map(|c| {
+            let label = if c.protocol_type == "s3" {
+                if let Some(bucket) = c.config.get("bucket").filter(|b| !b.is_empty()) {
+                    format!("{} · {}", c.name, bucket)
+                } else {
+                    c.name.clone()
                 }
-                format!("{} ({})", c.name, c.protocol_type.to_uppercase())
-            });
+            } else {
+                c.name.clone()
+            };
+            let (_, color) = protocol_icon_and_color(&c.protocol_type, theme);
+            (label, color)
+        });
 
         let transfer_badge = self.transfer.as_ref().filter(|t| !t.completed).map(|t| {
             let pct = t.percent().round() as u32;
-            format!("{} {}%", t.file_name, pct)
+            format!("{} · {}%", t.file_name, pct)
         });
 
         let is_dark = theme.is_dark();
         let sidebar_collapsed = self.settings.sidebar_collapsed;
+        let active_edit_count = self.all_active_sessions.len();
 
-        TitleBar::new().child(
+        let update_badge: Option<String> = match &self.update_state {
+            AppUpdateState::Available(info) | AppUpdateState::ReadyManual { info, .. } => {
+                Some(match self.lang {
+                    Lang::Zh => format!("升级 v{}", info.latest_version),
+                    Lang::En => format!("Update v{}", info.latest_version),
+                })
+            }
+            AppUpdateState::Downloading {
+                downloaded, total, ..
+            } => {
+                let pct = match total {
+                    Some(t) if *t > 0 => ((*downloaded as f64 / *t as f64) * 100.0).min(100.0),
+                    _ => 0.0,
+                };
+                Some(match self.lang {
+                    Lang::Zh => format!("下载更新 {:.0}%", pct),
+                    Lang::En => format!("Updating {:.0}%", pct),
+                })
+            }
+            AppUpdateState::Installing { .. } => {
+                Some(s.pick("正在安装更新...", "Installing...").to_string())
+            }
+            _ => None,
+        };
+
+        TitleBar::new().h(px(38.0)).child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .w_full()
-                .pr_2()
+                .pr_3()
+                // 左侧：侧边栏开关 + 品牌图标 + 当前连接胶囊
                 .child(
                     div()
                         .flex()
@@ -405,36 +536,140 @@ impl MpfmApp {
                                 })),
                         )
                         .child(
+                            img(super::app_icon_image())
+                                .size(px(18.0))
+                                .rounded_sm()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child("MPFM"),
                         )
-                        .when_some(active_conn_label, |el, label| {
+                        .when_some(active_conn_badge, |el, (label, dot_color)| {
                             el.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("/ {}", label)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(theme.muted.opacity(0.65))
+                                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                    .child(
+                                        div()
+                                            .max_w(px(180.0))
+                                            .text_xs()
+                                            .text_color(theme.foreground.opacity(0.85))
+                                            .truncate()
+                                            .child(label),
+                                    ),
                             )
                         }),
                 )
+                // 居中：Codex / Raycast 风格 ⌘K 快速切换与命令面板入口
+                .child(
+                    div()
+                        .id("titlebar-cmd-k-trigger")
+                        .w(px(280.0))
+                        .h(px(26.0))
+                        .px_3()
+                        .rounded_lg()
+                        .bg(theme.muted.opacity(0.55))
+                        .border_1()
+                        .border_color(theme.border.opacity(0.65))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .hover(|st| st.bg(theme.muted.opacity(0.9)).border_color(theme.border))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_command_palette(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(lucide("search").xsmall().text_color(theme.muted_foreground))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    s.pick(
+                                        "快速切换连接或命令...",
+                                        "Jump to connection or command...",
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(theme.background.opacity(0.8))
+                                .border_1()
+                                .border_color(theme.border.opacity(0.6))
+                                .text_color(theme.muted_foreground)
+                                .text_size(px(10.0))
+                                .child("⌘K"),
+                        ),
+                )
+                // 右侧：编辑中提示 + 传输状态 + 升级按钮 + 主题 + 语言 + 设置
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_1()
+                        .when(active_edit_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("titlebar-active-edits")
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(theme.warning.opacity(0.15))
+                                    .text_color(theme.warning)
+                                    .text_xs()
+                                    .hover(|st| st.bg(theme.warning.opacity(0.24)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_command_palette(window, cx);
+                                    }))
+                                    .child(match self.lang {
+                                        Lang::Zh => format!("{} 编辑中", active_edit_count),
+                                        Lang::En => format!("{} editing", active_edit_count),
+                                    }),
+                            )
+                        })
                         .when_some(transfer_badge, |el, text| {
                             el.child(
                                 div()
                                     .px_2()
                                     .py(px(2.0))
                                     .rounded_full()
-                                    .bg(theme.primary.opacity(0.15))
+                                    .bg(theme.primary.opacity(0.14))
                                     .text_color(theme.primary)
                                     .text_xs()
+                                    .max_w(px(160.0))
+                                    .truncate()
                                     .child(text),
+                            )
+                        })
+                        .when_some(update_badge, |el, text| {
+                            el.child(
+                                Button::new("titlebar-update-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(lucide("circle-arrow-up"))
+                                    .label(text)
+                                    .tooltip(s.pick(
+                                        "发现新版本，点击查看并升级",
+                                        "New version available — click to update",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.check_for_updates_manual(window, cx);
+                                    })),
                             )
                         })
                         .child(
@@ -477,81 +712,379 @@ impl MpfmApp {
         )
     }
 
-    pub fn render_status_bar(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
+    /// Codex / Raycast 风格全局命令面板 (`⌘K`)
+    fn render_command_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         let s = Strings(self.lang);
+        let query = self
+            .command_palette_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
 
-        let left_info = if let Some(tab) = self.active_tab() {
-            let selected = tab.selected_paths.len();
-            if selected > 0 {
-                match self.lang {
-                    Lang::Zh => format!("共 {} 项 · 已选 {} 项", tab.total, selected),
-                    Lang::En => format!("{} items · {} selected", tab.total, selected),
-                }
-            } else {
-                match self.lang {
-                    Lang::Zh => format!("共 {} 项", tab.total),
-                    Lang::En => format!("{} items", tab.total),
-                }
-            }
-        } else {
-            match self.lang {
-                Lang::Zh => format!("已配置 {} 个存储连接", self.connections.len()),
-                Lang::En => format!("{} connections configured", self.connections.len()),
-            }
-        };
+        let matched_conns: Vec<ConnectionInfo> = self
+            .connections
+            .iter()
+            .filter(|c| {
+                query.is_empty()
+                    || c.name.to_lowercase().contains(&query)
+                    || c.protocol_type.to_lowercase().contains(&query)
+                    || c.config
+                        .get("bucket")
+                        .map(|b| b.to_lowercase().contains(&query))
+                        .unwrap_or(false)
+                    || c.config
+                        .get("host")
+                        .map(|h| h.to_lowercase().contains(&query))
+                        .unwrap_or(false)
+            })
+            .take(10)
+            .cloned()
+            .collect();
 
-        let edit_count = self.all_active_sessions.len();
+        let matched_sessions: Vec<EditSessionResult> = self
+            .all_active_sessions
+            .iter()
+            .filter(|sess| {
+                query.is_empty()
+                    || sess.file_name.to_lowercase().contains(&query)
+                    || sess.remote_path.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let has_active_tab = self.active_tab_id.is_some();
 
         div()
-            .h(px(26.0))
-            .w_full()
+            .id("cmd-palette-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(black().opacity(0.4))
             .flex()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.status_bar)
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(div().flex().items_center().gap_3().child(left_info).when(
-                edit_count > 0,
-                |el| {
-                    el.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(theme.warning.opacity(0.18))
-                            .text_color(theme.warning)
-                            .child(match self.lang {
-                                Lang::Zh => format!("{} 个文件正在外部编辑", edit_count),
-                                Lang::En => format!("{} active edit session(s)", edit_count),
-                            }),
-                    )
-                },
-            ))
+            .justify_center()
+            .items_start()
+            .pt(px(88.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.command_palette_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .id("cmd-palette-card")
+                    .w(px(560.0))
+                    .max_h(px(500.0))
+                    .rounded_xl()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_2xl()
+                    .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // 顶部搜索输入
                     .child(
                         div()
-                            .id("statusbar-settings")
-                            .cursor_pointer()
-                            .hover(|st| st.text_color(theme.foreground))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings_dialog(window, cx);
-                            }))
-                            .child(s.settings()),
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(theme.border.opacity(0.65))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(lucide("search").small().text_color(theme.muted_foreground))
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&self.command_palette_input).appearance(false),
+                                ),
+                            )
+                            .child(
+                                Button::new("cmd-palette-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(lucide("x"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.command_palette_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
-                    .child(format!("v{} · GPUI", VERSION)),
+                    // 滚动结果区
+                    .child(
+                        div()
+                            .id("cmd-palette-scroll")
+                            .flex_1()
+                            .max_h(px(400.0))
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_shrink_0()
+                                    .p_2()
+                                    .gap_2()
+                                    // 连接匹配
+                                    .when(!matched_conns.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(s.connections()),
+                                                )
+                                                .children(
+                                                    matched_conns.into_iter().enumerate().map(
+                                                        |(idx, conn)| {
+                                                            let (icon_name, color) =
+                                                                protocol_icon_and_color(
+                                                                    &conn.protocol_type,
+                                                                    &theme,
+                                                                );
+                                                            let sub = connection_subtitle(&conn);
+                                                            let cid = conn.id.clone();
+                                                            div()
+                                                            .id(("cmd-conn", idx))
+                                                            .flex()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .px_2()
+                                                            .py(px(7.0))
+                                                            .rounded_lg()
+                                                            .cursor_pointer()
+                                                            .hover(|st| st.bg(theme.list_hover))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.command_palette_open =
+                                                                        false;
+                                                                    this.select_or_open_connection(
+                                                                        &cid, window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(24.0))
+                                                                            .rounded_md()
+                                                                            .bg(color.opacity(0.14))
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .child(
+                                                                                lucide(icon_name)
+                                                                                    .xsmall()
+                                                                                    .text_color(
+                                                                                        color,
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .text_color(
+                                                                                theme.foreground,
+                                                                            )
+                                                                            .child(conn.name),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(sub),
+                                                            )
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                    })
+                                    // 活跃编辑会话
+                                    .when(!matched_sessions.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(s.pick(
+                                                            "正在编辑的文件",
+                                                            "Active Edit Sessions",
+                                                        )),
+                                                )
+                                                .children(
+                                                    matched_sessions.into_iter().enumerate().map(
+                                                        |(i, sess)| {
+                                                            let sid = sess.session_id.clone();
+                                                            div()
+                                                            .id(("cmd-sess", i))
+                                                            .flex()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .px_2()
+                                                            .py(px(7.0))
+                                                            .rounded_lg()
+                                                            .cursor_pointer()
+                                                            .hover(|st| st.bg(theme.list_hover))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.command_palette_open =
+                                                                        false;
+                                                                    this.finish_edit_session_by_id(
+                                                                        sid.clone(),
+                                                                        "normal".to_string(),
+                                                                        None,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        lucide("pencil")
+                                                                            .xsmall()
+                                                                            .text_color(
+                                                                                theme.warning,
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .child(format!(
+                                                                                "{} · {}",
+                                                                                s.finish_edit(),
+                                                                                sess.file_name
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(sess.editor_name),
+                                                            )
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                    })
+                                    // 快捷命令
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(s.pick("快捷命令", "Commands")),
+                                            )
+                                            .child(palette_action_row(
+                                                "cmd-act-new-conn",
+                                                "plus",
+                                                s.add_connection(),
+                                                "⌘N",
+                                                &theme,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.command_palette_open = false;
+                                                    this.open_add_connection_dialog(
+                                                        None, window, cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .when(has_active_tab, |el| {
+                                                el.child(palette_action_row(
+                                                    "cmd-act-upload",
+                                                    "upload",
+                                                    s.upload_file(),
+                                                    "⌘U",
+                                                    &theme,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.command_palette_open = false;
+                                                        this.trigger_upload_single_file(window, cx);
+                                                    }),
+                                                ))
+                                                .child(palette_action_row(
+                                                    "cmd-act-mkdir",
+                                                    "folder-plus",
+                                                    s.create_folder(),
+                                                    "⇧⌘N",
+                                                    &theme,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.command_palette_open = false;
+                                                        this.open_create_directory_dialog(
+                                                            window, cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            })
+                                            .child(palette_action_row(
+                                                "cmd-act-settings",
+                                                "settings",
+                                                s.settings(),
+                                                "⌘,",
+                                                &theme,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.command_palette_open = false;
+                                                    this.open_settings_dialog(window, cx);
+                                                }),
+                                            ))
+                                            .child(palette_action_row(
+                                                "cmd-act-updates",
+                                                "circle-arrow-up",
+                                                s.pick("检查软件更新", "Check for Updates"),
+                                                "",
+                                                &theme,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.command_palette_open = false;
+                                                    this.check_for_updates_manual(window, cx);
+                                                }),
+                                            ))
+                                            .child(palette_action_row(
+                                                "cmd-act-diag",
+                                                "info",
+                                                s.export_diagnostics(),
+                                                "",
+                                                &theme,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.command_palette_open = false;
+                                                    this.export_diagnostics_flow(window, cx);
+                                                }),
+                                            )),
+                                    ),
+                            ),
+                    ),
             )
     }
 
@@ -585,19 +1118,19 @@ impl MpfmApp {
         div()
             .absolute()
             .inset_0()
-            .bg(black().opacity(0.45))
+            .bg(black().opacity(0.4))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
-                    .w(px(440.0))
+                    .w(px(450.0))
                     .p_5()
-                    .rounded_lg()
+                    .rounded_xl()
                     .bg(theme.background)
                     .border_1()
                     .border_color(theme.border)
-                    .shadow_lg()
+                    .shadow_2xl()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -617,6 +1150,10 @@ impl MpfmApp {
                                 let idx = transfer.file_index.map(|i| i + 1).unwrap_or(count);
                                 el.child(
                                     div()
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(theme.muted)
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(format!("{}/{}", idx.min(count), count)),
@@ -651,7 +1188,7 @@ impl MpfmApp {
                         el.child(
                             div()
                                 .p_2()
-                                .rounded_md()
+                                .rounded_lg()
                                 .bg(theme.danger.opacity(0.12))
                                 .text_color(theme.danger)
                                 .text_xs()
@@ -720,11 +1257,11 @@ impl MpfmApp {
                     .w(px(620.0))
                     .max_h(px(520.0))
                     .p_5()
-                    .rounded_lg()
+                    .rounded_xl()
                     .bg(theme.background)
                     .border_1()
                     .border_color(theme.border)
-                    .shadow_lg()
+                    .shadow_2xl()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -763,7 +1300,9 @@ impl MpfmApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(c) = this.batch_conflict.as_mut() {
                                                     for item in &mut c.items {
-                                                        if item.conflict_exists || item.duplicate_in_batch {
+                                                        if item.conflict_exists
+                                                            || item.duplicate_in_batch
+                                                        {
                                                             item.action = ConflictAction::Skip;
                                                         }
                                                     }
@@ -778,7 +1317,9 @@ impl MpfmApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(c) = this.batch_conflict.as_mut() {
                                                     for item in &mut c.items {
-                                                        if item.conflict_exists && !item.conflict_is_dir {
+                                                        if item.conflict_exists
+                                                            && !item.conflict_is_dir
+                                                        {
                                                             item.action = ConflictAction::Overwrite;
                                                         }
                                                     }
@@ -796,7 +1337,7 @@ impl MpfmApp {
                             .overflow_y_scroll()
                             .border_1()
                             .border_color(theme.border)
-                            .rounded_md()
+                            .rounded_lg()
                             .children(conflict_rows.into_iter().map(|(idx, item)| {
                                 let reason = if item.conflict_is_dir {
                                     s.pick("远端存在同名目录", "Remote directory exists")
@@ -808,12 +1349,13 @@ impl MpfmApp {
                                 let locked_skip = item.conflict_is_dir || item.duplicate_in_batch;
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .justify_between()
                                     .px_3()
                                     .py_2()
                                     .border_b_1()
-                                    .border_color(theme.border)
+                                    .border_color(theme.border.opacity(0.6))
                                     .child(
                                         div()
                                             .flex()
@@ -838,14 +1380,18 @@ impl MpfmApp {
                                             .child(
                                                 Button::new(("conflict-skip", idx))
                                                     .xsmall()
-                                                    .with_variant(if item.action == ConflictAction::Skip {
-                                                        gpui_kit::component::button::ButtonVariant::Primary
-                                                    } else {
-                                                        gpui_kit::component::button::ButtonVariant::Default
-                                                    })
+                                                    .with_variant(
+                                                        if item.action == ConflictAction::Skip {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Default
+                                                        },
+                                                    )
                                                     .label(s.pick("跳过", "Skip"))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(c) = this.batch_conflict.as_mut() {
+                                                        if let Some(c) =
+                                                            this.batch_conflict.as_mut()
+                                                        {
                                                             if let Some(it) = c.items.get_mut(idx) {
                                                                 it.action = ConflictAction::Skip;
                                                                 cx.notify();
@@ -857,16 +1403,22 @@ impl MpfmApp {
                                                 Button::new(("conflict-overwrite", idx))
                                                     .xsmall()
                                                     .disabled(locked_skip)
-                                                    .with_variant(if item.action == ConflictAction::Overwrite {
-                                                        gpui_kit::component::button::ButtonVariant::Danger
-                                                    } else {
-                                                        gpui_kit::component::button::ButtonVariant::Default
-                                                    })
+                                                    .with_variant(
+                                                        if item.action == ConflictAction::Overwrite
+                                                        {
+                                                            ButtonVariant::Danger
+                                                        } else {
+                                                            ButtonVariant::Default
+                                                        },
+                                                    )
                                                     .label(s.pick("覆盖", "Overwrite"))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(c) = this.batch_conflict.as_mut() {
+                                                        if let Some(c) =
+                                                            this.batch_conflict.as_mut()
+                                                        {
                                                             if let Some(it) = c.items.get_mut(idx) {
-                                                                it.action = ConflictAction::Overwrite;
+                                                                it.action =
+                                                                    ConflictAction::Overwrite;
                                                                 cx.notify();
                                                             }
                                                         }
@@ -928,11 +1480,11 @@ impl MpfmApp {
                 div()
                     .w(px(520.0))
                     .p_5()
-                    .rounded_lg()
+                    .rounded_xl()
                     .bg(theme.background)
                     .border_1()
                     .border_color(theme.border)
-                    .shadow_lg()
+                    .shadow_2xl()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -945,9 +1497,9 @@ impl MpfmApp {
                     )
                     .child(
                         div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.warning.opacity(0.15))
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme.warning.opacity(0.14))
                             .text_color(theme.warning)
                             .text_xs()
                             .child(err_msg),
@@ -1025,6 +1577,81 @@ impl MpfmApp {
     }
 }
 
+pub fn connection_subtitle(conn: &ConnectionInfo) -> String {
+    match conn.protocol_type.as_str() {
+        "s3" => conn
+            .config
+            .get("bucket")
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "S3".to_string()),
+        "ftp" => conn
+            .config
+            .get("host")
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "FTP".to_string()),
+        "fs" => conn
+            .config
+            .get("root_dir")
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "Local FS".to_string()),
+        other => other.to_uppercase(),
+    }
+}
+
+fn palette_action_row(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &str,
+    shortcut: &str,
+    theme: &gpui_kit::component::Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .px_2()
+        .py(px(7.0))
+        .rounded_lg()
+        .cursor_pointer()
+        .hover(|st| st.bg(theme.list_hover))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    lucide(icon_name)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(label.to_string()),
+                ),
+        )
+        .when(!shortcut.is_empty(), |el| {
+            el.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .bg(theme.muted)
+                    .text_size(px(11.0))
+                    .text_color(theme.muted_foreground)
+                    .child(shortcut.to_string()),
+            )
+        })
+}
+
 impl Render for MpfmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -1032,6 +1659,8 @@ impl Render for MpfmApp {
         let batch_conflict = self.batch_conflict.clone();
         let edit_conflict = self.edit_conflict.clone();
         let preview = self.preview.clone();
+        let palette_open = self.command_palette_open;
+        let update_modal_open = self.update_modal_open;
 
         div()
             .relative()
@@ -1040,6 +1669,28 @@ impl Render for MpfmApp {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    if this.command_palette_open || this.update_modal_open || this.preview.is_some()
+                    {
+                        this.close_top_overlay(cx);
+                    } else {
+                        this.navigate_active_tab_back(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    if !this.command_palette_open
+                        && !this.update_modal_open
+                        && this.preview.is_none()
+                    {
+                        this.navigate_active_tab_forward(window, cx);
+                    }
+                }),
+            )
             .child(self.render_title_bar(window, cx))
             .child(
                 div()
@@ -1050,7 +1701,6 @@ impl Render for MpfmApp {
                     .child(self.render_sidebar(window, cx))
                     .child(self.render_main_workspace(window, cx)),
             )
-            .child(self.render_status_bar(window, cx))
             .when_some(preview, |el, preview_state| {
                 el.child(self.render_preview_overlay(&preview_state, window, cx))
             })
@@ -1062,6 +1712,12 @@ impl Render for MpfmApp {
             })
             .when_some(transfer, |el, t| {
                 el.child(self.render_transfer_overlay(&t, cx))
+            })
+            .when(update_modal_open, |el| {
+                el.child(self.render_update_overlay(cx))
+            })
+            .when(palette_open, |el| {
+                el.child(self.render_command_palette_overlay(cx))
             })
     }
 }

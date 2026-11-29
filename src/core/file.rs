@@ -145,7 +145,7 @@ impl FileManager {
     pub async fn list(&self, path: &str) -> Result<Vec<Entry>> {
         debug!("列出路径内容: {}", path);
 
-        let path = normalize_path(path);
+        let path = normalize_dir_prefix(path);
 
         // 获取目录列表，过滤 S3 等存储返回的当前目录 folder marker
         let result = self.operator.list(&path).await?;
@@ -202,7 +202,7 @@ impl FileManager {
             path, page, page_size
         );
 
-        let path = normalize_path(path);
+        let path = normalize_dir_prefix(path);
 
         // 获取完整目录列表，过滤自引用的 folder marker
         let mut all_entries =
@@ -873,7 +873,7 @@ impl FileManager {
             path, query, page, page_size
         );
 
-        let path = normalize_path(path);
+        let path = normalize_dir_prefix(path);
 
         // 获取完整目录列表，过滤自引用的 folder marker
         let all_entries = filter_self_referential_entries(&path, self.operator.list(&path).await?);
