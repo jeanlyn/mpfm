@@ -569,16 +569,13 @@ fn is_macos_app_bundle(path: &Path) -> bool {
 }
 
 fn editor_candidate_exists(path: &Path) -> bool {
-    if path.is_file() {
-        return true;
-    }
     #[cfg(target_os = "macos")]
     {
-        is_macos_app_bundle(path)
+        path.is_file() || is_macos_app_bundle(path)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        path.is_file()
     }
 }
 

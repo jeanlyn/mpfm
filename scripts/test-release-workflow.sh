@@ -160,8 +160,9 @@ bash "$package_script" \
 
 linux_archive="$tmp_dir/out-linux/mpfm-v9.9.9-desktop-linux-x86_64.tar.gz"
 test -f "$linux_archive"
-tar -tzf "$linux_archive" | grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/multi-protocol-file-manager"
-tar -tzf "$linux_archive" | grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/mpfm.desktop"
-tar -tzf "$linux_archive" | grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/icon.png"
+linux_archive_entries="$(tar -tzf "$linux_archive")"
+grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/multi-protocol-file-manager" <<< "$linux_archive_entries"
+grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/mpfm.desktop" <<< "$linux_archive_entries"
+grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/icon.png" <<< "$linux_archive_entries"
 
 echo "[test-release-workflow] OK"
