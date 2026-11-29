@@ -27,20 +27,16 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-# Optimization: Only run checks if code-related files have changed
-# We read from stdin which provides: <local ref> <local sha> <remote ref> <remote sha>
+# Only run checks if Rust, script, or workflow files changed
 while read -r local_ref local_sha remote_ref remote_sha; do
   if [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
-    # New branch: check all files in the current commit
     range="$local_sha"
   else
-    # Existing branch: check diff between remote and local
     range="$remote_sha..$local_sha"
   fi
 
-  # Define patterns that trigger a check (Rust, UI, Configs, Scripts)
-  if git diff --name-only "$range" | grep -qE '\.(rs|toml|json|ts|tsx|css|html|sh)$|^ui/|^src/|^scripts/'; then
-    echo "[hooks] Code changes detected in $range, running checks..."
+  if git diff --name-only "$range" | grep -qE '\.(rs|toml|sh|ps1|yml|yaml)$|^src/|^scripts/|^\.github/'; then
+    echo "[hooks] Code/CI changes detected in $range, running checks..."
     bash "$repo_root/scripts/check.sh"
     exit $?
   fi

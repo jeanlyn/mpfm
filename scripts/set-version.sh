@@ -15,18 +15,19 @@ if [ "$#" -ne 1 ]; then
   exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 version="${1#v}"
 
-python3 - "$version" <<'PY'
+python3 - "$REPO_ROOT" "$version" <<'PY'
 import pathlib
 import re
 import sys
 
-version = sys.argv[1]
+repo_root = pathlib.Path(sys.argv[1])
+version = sys.argv[2]
 if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?", version):
     raise SystemExit(f"Invalid version: {version}")
-
-repo_root = pathlib.Path.cwd()
 
 cargo_path = repo_root / "Cargo.toml"
 cargo_text = cargo_path.read_text(encoding="utf-8")
@@ -40,3 +41,8 @@ cargo_path.write_text(cargo_text, encoding="utf-8")
 
 print(version)
 PY
+
+# Keep Cargo.lock package version in sync with Cargo.toml when cargo is available.
+if command -v cargo >/dev/null 2>&1; then
+  (cd "$REPO_ROOT" && cargo metadata --format-version 1 >/dev/null)
+fi

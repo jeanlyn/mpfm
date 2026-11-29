@@ -27,24 +27,29 @@ assert_fails() {
 assert_succeeds bash "$gate_script" \
   "Basic Checks=success" \
   "Full Tests=success" \
-  "Windows Release Script Tests=success"
+  "macOS Check=success"
 
 assert_fails bash "$gate_script" \
   "Basic Checks=failure" \
   "Full Tests=success" \
-  "Windows Release Script Tests=success"
+  "macOS Check=success"
 assert_fails bash "$gate_script" \
   "Basic Checks=success" \
   "Full Tests=skipped" \
-  "Windows Release Script Tests=success"
+  "macOS Check=success"
 assert_fails bash "$gate_script" \
   "Basic Checks=success" \
   "Full Tests=success" \
-  "Windows Release Script Tests=cancelled"
+  "macOS Check=cancelled"
 assert_fails bash "$gate_script"
 
 ruby - "$ci_workflow" <<'RUBY'
 require "yaml"
+
+raw = File.read(ARGV.fetch(0))
+["pnpm", "setup-node", "libwebkit2gtk", "test-fixed-webview2-assets.ps1"].each do |legacy|
+  abort "CI workflow must not reference legacy token #{legacy}" if raw.include?(legacy)
+end
 
 workflow = YAML.load_file(ARGV.fetch(0))
 events = workflow["on"] || workflow[true]
@@ -59,9 +64,13 @@ expected_group = '${{ github.workflow }}-${{ github.event.pull_request.number ||
 abort "CI concurrency group must be stable per pull request or branch" unless concurrency["group"] == expected_group
 abort "Obsolete CI runs must be cancelled" unless concurrency["cancel-in-progress"] == true
 
-gate = workflow.fetch("jobs").fetch("ci-gate")
+jobs = workflow.fetch("jobs")
+macos = jobs.fetch("macos-check")
+abort "macOS Check must run on macos-latest" unless macos["runs-on"] == "macos-latest"
+
+gate = jobs.fetch("ci-gate")
 abort "Aggregate job must have the stable name CI Gate" unless gate["name"] == "CI Gate"
-expected_needs = ["basic-checks", "full-tests", "windows-release-script-tests"]
+expected_needs = ["basic-checks", "full-tests", "macos-check"]
 abort "CI Gate dependencies are incomplete" unless gate["needs"] == expected_needs
 condition = gate.fetch("if")
 abort "CI Gate must evaluate dependency results even after failures" unless condition.include?("always()")
@@ -73,7 +82,7 @@ command = gate_step.fetch("run")
 [
   'Basic Checks=${{ needs.basic-checks.result }}',
   'Full Tests=${{ needs.full-tests.result }}',
-  'Windows Release Script Tests=${{ needs.windows-release-script-tests.result }}'
+  'macOS Check=${{ needs.macos-check.result }}'
 ].each do |argument|
   abort "CI Gate does not pass #{argument}" unless command.include?(argument)
 end

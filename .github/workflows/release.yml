@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing tag to rebuild, for example v0.2.3"
+        description: "Existing tag to rebuild, for example v0.4.0"
         required: true
         type: string
 
@@ -15,7 +15,6 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: short
-  HUSKY: 0
 
 concurrency:
   group: "${{ github.workflow }}-${{ inputs.release_tag || github.ref_name }}"
@@ -70,11 +69,9 @@ jobs:
             echo '__MPFM_RELEASE_NOTES__'
           } >> "$GITHUB_OUTPUT"
 
-  publish-desktop:
+  build-desktop:
     name: Desktop (${{ matrix.name }})
-    needs: [check-version, release-notes]
-    permissions:
-      contents: write
+    needs: [check-version]
     strategy:
       fail-fast: false
       matrix:
@@ -84,25 +81,26 @@ jobs:
             asset_os: macos
             asset_arch: aarch64
             rust_target: aarch64-apple-darwin
-            bundle_args: --target aarch64-apple-darwin --bundles dmg
+            artifact_ext: dmg
           - name: macOS Intel
             os: macos-latest
             asset_os: macos
             asset_arch: x86_64
             rust_target: x86_64-apple-darwin
-            bundle_args: --target x86_64-apple-darwin --bundles dmg
+            artifact_ext: dmg
           - name: Linux
             os: ubuntu-22.04
             asset_os: linux
             asset_arch: x86_64
-            rust_target: ""
-            bundle_args: ""
+            rust_target: x86_64-unknown-linux-gnu
+            artifact_ext: tar.gz
           - name: Windows
             os: windows-2022
             asset_os: windows
             asset_arch: x86_64
-            rust_target: ""
-            bundle_args: ""
+            rust_target: x86_64-pc-windows-msvc
+            artifact_ext: zip
+            msvc_arch: amd64
 
     runs-on: ${{ matrix.os }}
 
@@ -112,61 +110,88 @@ jobs:
         with:
           ref: refs/tags/${{ needs.check-version.outputs.tag_name }}
 
-      - name: Install Linux desktop dependencies
-        if: matrix.os == 'ubuntu-22.04'
+      - name: Install Linux GPUI dependencies
+        if: matrix.asset_os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            ui/pnpm-lock.yaml
+          sudo apt-get install -y \
+            pkg-config \
+            cmake \
+            clang \
+            libclang-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libzstd-dev
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Add release target
-        if: matrix.rust_target != ''
-        run: rustup target add ${{ matrix.rust_target }}
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Setup MSVC developer command prompt
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: amd64
+          arch: ${{ matrix.msvc_arch }}
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: desktop-release
+          key: ${{ matrix.os }}-${{ matrix.rust_target }}
           workspaces: |
             . -> target
 
-      - name: Install project dependencies
-        run: bash ./scripts/bootstrap.sh
+      - name: Build desktop binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin multi-protocol-file-manager --target "${{ matrix.rust_target }}"
 
-      - name: Build and publish desktop bundle
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+      - name: Build desktop binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --bin multi-protocol-file-manager --target "${{ matrix.rust_target }}"
+
+      - name: Package desktop artifact (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ./scripts/package-desktop.sh \
+            --os "${{ matrix.asset_os }}" \
+            --arch "${{ matrix.asset_arch }}" \
+            --version "${{ needs.check-version.outputs.version }}" \
+            --binary "target/${{ matrix.rust_target }}/release/multi-protocol-file-manager" \
+            --out-dir dist
+
+      - name: Package desktop artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/package-desktop.ps1 `
+            -Version "${{ needs.check-version.outputs.version }}" `
+            -Arch "${{ matrix.asset_arch }}" `
+            -Binary "target/${{ matrix.rust_target }}/release/multi-protocol-file-manager.exe" `
+            -OutDir "dist"
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
         with:
-          tagName: ${{ needs.check-version.outputs.tag_name }}
-          releaseName: mpfm ${{ needs.check-version.outputs.tag_name }}
-          releaseBody: ${{ needs.release-notes.outputs.body }}
-          releaseDraft: true
-          prerelease: false
-          assetNamePattern: mpfm-v[version]-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}[setup][ext]
-          args: ${{ matrix.bundle_args }}
+          name: desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}
+          path: dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.${{ matrix.artifact_ext }}
+          if-no-files-found: error
 
   build-cli:
     name: Build CLI (${{ matrix.target }})
@@ -320,13 +345,20 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  publish-cli-release:
-    name: Publish CLI Release Assets
-    needs: [check-version, release-notes, build-cli]
+  publish-release:
+    name: Publish GitHub Release
+    needs: [check-version, release-notes, build-desktop, build-cli]
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - name: Download packaged desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: release-assets
+          merge-multiple: true
+
       - name: Download packaged CLI artifacts
         uses: actions/download-artifact@v4
         with:
@@ -334,10 +366,19 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Generate SHA256 checksums
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum mpfm-* | sort -k2 > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
       - name: List release assets
         run: find release-assets -maxdepth 1 -type f | sort
 
-      - name: Publish release assets
+      - name: Publish draft release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.check-version.outputs.tag_name }}
@@ -349,120 +390,3 @@ jobs:
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish-fixed-webview2:
-    name: Fixed WebView2 Windows (${{ matrix.arch }})
-    needs: [check-version]
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            target: x86_64-pc-windows-msvc
-            msvc_arch: amd64
-          - arch: arm64
-            target: aarch64-pc-windows-msvc
-            msvc_arch: amd64_arm64
-
-    runs-on: windows-2022
-
-    steps:
-      - name: Checkout tagged source
-        uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ needs.check-version.outputs.tag_name }}
-
-      - name: Patch tagged fixed WebView2 publish script
-        shell: pwsh
-        run: |
-          $path = "scripts/publish-fixed-webview2-assets.ps1"
-          $content = Get-Content -Path $path -Raw
-          $content = $content.Replace('$Tag:', '${Tag}:')
-          Set-Content -Path $path -Value $content -NoNewline
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            ui/pnpm-lock.yaml
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Add Rust target
-        run: rustup target add ${{ matrix.target }}
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: fixed-webview2-release
-          key: windows-${{ matrix.target }}
-          workspaces: |
-            . -> target
-
-      - name: Setup MSVC developer command prompt
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc_arch }}
-
-      - name: Install project dependencies
-        run: bash ./scripts/bootstrap.sh
-
-      - name: Download and setup WebView2 Runtime
-        shell: pwsh
-        run: |
-          ./scripts/setup-webview2-runtime.ps1 -Arch "${{ matrix.arch }}"
-
-      - name: Build fixed WebView2 application
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
-          RUSTFLAGS: -C target-feature=+crt-static
-          NODE_OPTIONS: --max_old_space_size=4096
-        run: |
-          pnpm exec tauri build --config tauri.win.conf.json --target ${{ matrix.target }}
-
-      - name: Rename artifacts with fixed-webview2 suffix
-        shell: pwsh
-        run: |
-          ./scripts/rename-fixed-webview2-artifacts.ps1 -Target "${{ matrix.target }}"
-
-      - name: Publish fixed WebView2 assets
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ./scripts/publish-fixed-webview2-assets.ps1 `
-            -Target "${{ matrix.target }}" `
-            -Tag "${{ needs.check-version.outputs.tag_name }}"
-
-  update-release-notes:
-    name: Update Release Notes
-    needs: [check-version, release-notes, publish-desktop, publish-cli-release, publish-fixed-webview2]
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - name: Update draft release body
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.check-version.outputs.tag_name }}
-          RELEASE_BODY: ${{ needs.release-notes.outputs.body }}
-        run: |
-          printf '%s\n' "$RELEASE_BODY" |
-            gh release edit "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --notes-file -

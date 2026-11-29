@@ -15,8 +15,8 @@ usage() {
 Usage: scripts/release.sh [--dry-run] <version>
 
 Examples:
-  pnpm run release -- 0.2.4
-  pnpm run release -- --dry-run 0.2.4
+  bash ./scripts/release.sh 0.4.1
+  bash ./scripts/release.sh --dry-run 0.4.1
 EOF
   exit 1
 }
@@ -56,10 +56,7 @@ TARGET_VERSION="${TARGET_VERSION#v}"
 RELEASE_TAG="v${TARGET_VERSION}"
 RELEASE_FILES=(
   "Cargo.toml"
-  "package.json"
-  "ui/package.json"
-  "tauri.conf.json"
-  "tauri.win.conf.json"
+  "Cargo.lock"
 )
 
 restore_release_files() {

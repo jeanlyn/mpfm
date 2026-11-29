@@ -20,7 +20,6 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: short
-  HUSKY: 0
 
 jobs:
   basic-checks:
@@ -36,42 +35,46 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Install Linux desktop dependencies
+      - name: Install Linux GPUI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y \
+            pkg-config \
+            cmake \
+            clang \
+            libclang-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libzstd-dev
 
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            ui/pnpm-lock.yaml
-
-      - name: Install frontend dependencies
-        run: bash ./scripts/bootstrap.sh
-
       - name: Check code formatting
         run: cargo fmt --all -- --check
 
-      - name: Check Rust compilation
-        run: cargo check --verbose
+      - name: Check Rust compilation (desktop + cli)
+        run: cargo check --all-targets --all-features --verbose
 
-      - name: TypeScript type checking
-        run: pnpm --dir ui run type-check
+      - name: Check CLI-only compilation
+        run: cargo check --bin main_cli --no-default-features --features cli --verbose
 
-      - name: Build frontend
-        run: pnpm --dir ui run build
+      - name: Test CI and release scripts
+        run: |
+          bash ./scripts/test-release-notes.sh
+          bash ./scripts/test-ci-workflow.sh
+          bash ./scripts/test-release-workflow.sh
 
   full-tests:
     name: Full Tests
@@ -82,10 +85,26 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Linux desktop dependencies
+      - name: Install Linux GPUI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y \
+            pkg-config \
+            cmake \
+            clang \
+            libclang-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libzstd-dev
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -95,41 +114,40 @@ jobs:
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            ui/pnpm-lock.yaml
-
-      - name: Install frontend dependencies
-        run: bash ./scripts/bootstrap.sh
-
       - name: Run shared checks
         run: bash ./scripts/check.sh
 
-      - name: Build project
-        run: cargo build --verbose
+      - name: Build project (desktop + cli)
+        run: cargo build --all-targets --all-features --verbose
+
+      - name: Build CLI binary
+        run: cargo build --bin main_cli --no-default-features --features cli --verbose
 
       - name: Run all tests
-        run: cargo test --verbose
+        run: cargo test --all-features --verbose
 
-  windows-release-script-tests:
-    name: Windows Release Script Tests
-    runs-on: windows-2022
+  macos-check:
+    name: macOS Check
+    runs-on: macos-latest
+    if: contains(fromJson('["master", "develop"]'), github.ref_name) || github.event_name == 'pull_request'
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Test fixed WebView2 release scripts
-        shell: pwsh
-        run: ./scripts/test-fixed-webview2-assets.ps1
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy on macOS (GPUI + Menu Bar + Dock icon)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run unit tests on macOS
+        run: cargo test --lib --all-features --verbose
 
   ci-gate:
     name: CI Gate
@@ -137,7 +155,7 @@ jobs:
     needs:
       - basic-checks
       - full-tests
-      - windows-release-script-tests
+      - macos-check
     if: ${{ always() && (github.event_name == 'pull_request' || github.ref_name == 'master' || github.ref_name == 'develop') }}
 
     steps:
@@ -149,4 +167,4 @@ jobs:
           bash ./scripts/ci-gate.sh \
             "Basic Checks=${{ needs.basic-checks.result }}" \
             "Full Tests=${{ needs.full-tests.result }}" \
-            "Windows Release Script Tests=${{ needs.windows-release-script-tests.result }}"
+            "macOS Check=${{ needs.macos-check.result }}"

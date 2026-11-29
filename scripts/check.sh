@@ -21,7 +21,16 @@ cargo fmt --all -- --check
 echo "[check] clippy (-D warnings)"
 cargo clippy --all-targets --all-features -- -D warnings
 
-echo "[check] release notes"
+echo "[check] cli-only feature check"
+cargo check --bin main_cli --no-default-features --features cli
+
+echo "[check] release notes test"
 bash "$SCRIPT_DIR/test-release-notes.sh"
+
+echo "[check] ci workflow test"
+bash "$SCRIPT_DIR/test-ci-workflow.sh"
+
+echo "[check] release workflow test"
+bash "$SCRIPT_DIR/test-release-workflow.sh"
 
 echo "[check] OK"

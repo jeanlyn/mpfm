@@ -8,11 +8,11 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 release_workflow="$repo_root/.github/workflows/release.yml"
-ci_workflow="$repo_root/.github/workflows/ci.yml"
 workflow_readme="$repo_root/.github/workflows/README.md"
-build_release="$repo_root/scripts/build-release.sh"
-rename_fixed_webview2="$repo_root/scripts/rename-fixed-webview2-artifacts.ps1"
-publish_fixed_webview2="$repo_root/scripts/publish-fixed-webview2-assets.ps1"
+release_script="$repo_root/scripts/release.sh"
+common_script="$repo_root/scripts/common.sh"
+package_script="$repo_root/scripts/package-desktop.sh"
+package_ps1="$repo_root/scripts/package-desktop.ps1"
 
 assert_contains() {
   local file="$1"
@@ -50,26 +50,30 @@ assert_not_line() {
 ruby - "$release_workflow" <<'RUBY'
 require "yaml"
 
+raw = File.read(ARGV.fetch(0))
+["pnpm", "setup-node", "tauri-action", "tauri.conf.json", "webview2", "libwebkit2gtk"].each do |legacy|
+  abort "Release workflow must not reference legacy token #{legacy}" if raw.downcase.include?(legacy)
+end
+
 workflow = YAML.load_file(ARGV.fetch(0))
 jobs = workflow.fetch("jobs")
 
-desktop_rows = jobs.fetch("publish-desktop").fetch("strategy").fetch("matrix").fetch("include")
+desktop_job = jobs.fetch("build-desktop")
+desktop_rows = desktop_job.fetch("strategy").fetch("matrix").fetch("include")
 desktop_actual = desktop_rows.map do |row|
-  row.values_at("name", "os", "asset_os", "asset_arch", "rust_target", "bundle_args")
+  row.values_at("name", "os", "asset_os", "asset_arch", "rust_target", "artifact_ext")
 end
 desktop_expected = [
-  ["macOS Apple Silicon", "macos-latest", "macos", "aarch64", "aarch64-apple-darwin", "--target aarch64-apple-darwin --bundles dmg"],
-  ["macOS Intel", "macos-latest", "macos", "x86_64", "x86_64-apple-darwin", "--target x86_64-apple-darwin --bundles dmg"],
-  ["Linux", "ubuntu-22.04", "linux", "x86_64", "", ""],
-  ["Windows", "windows-2022", "windows", "x86_64", "", ""]
+  ["macOS Apple Silicon", "macos-latest", "macos", "aarch64", "aarch64-apple-darwin", "dmg"],
+  ["macOS Intel", "macos-latest", "macos", "x86_64", "x86_64-apple-darwin", "dmg"],
+  ["Linux", "ubuntu-22.04", "linux", "x86_64", "x86_64-unknown-linux-gnu", "tar.gz"],
+  ["Windows", "windows-2022", "windows", "x86_64", "x86_64-pc-windows-msvc", "zip"]
 ]
-abort "Desktop release matrix does not match canonical OS/architecture mapping" unless desktop_actual == desktop_expected
+abort "Desktop release matrix does not match canonical GPUI OS/architecture mapping" unless desktop_actual == desktop_expected
 
-desktop_step = jobs.fetch("publish-desktop").fetch("steps").find do |step|
-  step["name"] == "Build and publish desktop bundle"
-end
-expected_pattern = 'mpfm-v[version]-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}[setup][ext]'
-abort "Desktop release asset pattern is not canonical" unless desktop_step&.fetch("with", {})&.fetch("assetNamePattern", nil) == expected_pattern
+desktop_upload = desktop_job.fetch("steps").find { |step| step["name"] == "Upload desktop artifact" }
+expected_desktop_path = 'dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.${{ matrix.artifact_ext }}'
+abort "Desktop upload path is not canonical" unless desktop_upload&.dig("with", "path") == expected_desktop_path
 
 cli_job = jobs.fetch("build-cli")
 cli_rows = cli_job.fetch("strategy").fetch("matrix").fetch("include")
@@ -90,68 +94,74 @@ unix_upload = cli_job.fetch("steps").find { |step| step["name"] == "Upload CLI a
 windows_upload = cli_job.fetch("steps").find { |step| step["name"] == "Upload CLI artifact (Windows)" }
 abort "Unix CLI upload must only include tar.gz archives" unless unix_upload&.fetch("if", nil) == "runner.os != 'Windows'" && unix_upload.dig("with", "path") == "dist/*.tar.gz"
 abort "Windows CLI upload must only include zip archives" unless windows_upload&.fetch("if", nil) == "runner.os == 'Windows'" && windows_upload.dig("with", "path") == "dist/*.zip"
+
+publish_job = jobs.fetch("publish-release")
+expected_needs = ["check-version", "release-notes", "build-desktop", "build-cli"]
+abort "publish-release must wait for all build jobs" unless publish_job["needs"] == expected_needs
 RUBY
 
-ruby - "$publish_fixed_webview2" <<'RUBY'
-script = File.read(ARGV.fetch(0))
-pattern_text = script[/\$Tag -match '([^']+)'/, 1]
-abort "Could not find fixed WebView2 release tag pattern" unless pattern_text
-
-pattern = Regexp.new(pattern_text)
-valid_tags = [
-  "v1.2.3",
-  "v1.2.3-rc.1",
-  "v1.2.3+build.4",
-  "v1.2.3-rc.1+build.4"
-]
-invalid_tags = ["1.2.3", "v1.2", "v1.2.3_rc.1"]
-
-valid_tags.each do |tag|
-  abort "Expected release tag pattern to accept #{tag}" unless pattern.match?(tag)
-end
-invalid_tags.each do |tag|
-  abort "Expected release tag pattern to reject #{tag}" if pattern.match?(tag)
-end
-RUBY
-
-assert_contains "$release_workflow" "bundle_args: --target aarch64-apple-darwin --bundles dmg"
-assert_contains "$release_workflow" "bundle_args: --target x86_64-apple-darwin --bundles dmg"
-assert_not_contains "$release_workflow" "--bundles app"
-assert_contains "$release_workflow" "asset_os: macos"
-assert_contains "$release_workflow" "asset_os: linux"
-assert_contains "$release_workflow" "asset_os: windows"
-assert_contains "$release_workflow" "asset_arch: x86_64"
-assert_contains "$release_workflow" "asset_arch: aarch64"
-assert_contains "$release_workflow" 'assetNamePattern: mpfm-v[version]-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}[setup][ext]'
-assert_not_contains "$release_workflow" 'releaseAssetNamePattern:'
+assert_contains "$release_workflow" "bash ./scripts/package-desktop.sh"
+assert_contains "$release_workflow" "./scripts/package-desktop.ps1"
+assert_contains "$release_workflow" "SHA256SUMS.txt"
 assert_contains "$release_workflow" 'mpfm-v${VERSION}-cli-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.tar.gz'
 assert_contains "$release_workflow" 'mpfm-v$version-cli-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.zip'
 assert_contains "$release_workflow" 'path: dist/*.tar.gz'
 assert_contains "$release_workflow" 'path: dist/*.zip'
 assert_not_line "$release_workflow" "          path: dist/*"
 
-assert_contains "$build_release" "--bundles dmg"
-assert_not_contains "$build_release" "--bundles app"
+assert_not_contains "$release_script" "package.json"
+assert_not_contains "$release_script" "tauri.conf.json"
+assert_contains "$release_script" '"Cargo.toml"'
+assert_contains "$release_script" '"Cargo.lock"'
+
+assert_not_contains "$common_script" "ensure_min_node"
+assert_not_contains "$common_script" "pnpm"
+assert_contains "$common_script" "ensure_cargo"
+
+assert_contains "$package_ps1" 'mpfm-v$cleanVersion-desktop-windows-$Arch'
 
 assert_contains "$workflow_readme" "macOS Apple Silicon \`dmg\`"
 assert_contains "$workflow_readme" "macOS Intel \`dmg\`"
+assert_contains "$workflow_readme" "SHA256SUMS.txt"
 assert_contains "$workflow_readme" "## FAQ"
-assert_contains "$workflow_readme" "macOS 安装时报错"
-assert_contains "$workflow_readme" "xattr -dr com.apple.quarantine"
-assert_contains "$workflow_readme" 'mpfm-v{version}-{type}-{os}-{arch}'
-assert_contains "$workflow_readme" 'mpfm-v0.3.1-desktop-macos-aarch64.dmg'
-assert_contains "$workflow_readme" 'mpfm-v0.3.1-cli-windows-x86_64.zip'
-assert_contains "$workflow_readme" 'Tauri updater 元数据 `latest.json` 保留固定名称'
+assert_contains "$workflow_readme" "xattr -dr com.apple.quarantine /Applications/mpfm.app"
+assert_not_contains "$workflow_readme" "tauri.conf.json"
+assert_not_contains "$workflow_readme" "WebView2"
+assert_not_contains "$workflow_readme" "pnpm run"
 
-assert_contains "$rename_fixed_webview2" '"x86_64-pc-windows-msvc" { "x86_64" }'
-assert_contains "$rename_fixed_webview2" '"aarch64-pc-windows-msvc" { "aarch64" }'
-assert_contains "$rename_fixed_webview2" '$assetBase = "mpfm-v$version-desktop-windows-$assetArch-fixed-webview2"'
-assert_contains "$rename_fixed_webview2" '$newName = "$assetBase-$wixLanguage.msi"'
-assert_contains "$rename_fixed_webview2" '$newName = "$assetBase-setup.exe"'
-assert_contains "$publish_fixed_webview2" '$assetBase = "mpfm-v$version-desktop-windows-$assetArch-fixed-webview2"'
-assert_contains "$publish_fixed_webview2" '"$bundleRoot/msi/$assetBase-*.msi"'
-assert_contains "$publish_fixed_webview2" '"$bundleRoot/nsis/$assetBase-setup.exe"'
-assert_contains "$ci_workflow" "windows-release-script-tests:"
-assert_contains "$ci_workflow" "run: ./scripts/test-fixed-webview2-assets.ps1"
+# Smoke-test desktop packaging layout in a temporary directory
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+mock_bin="$tmp_dir/multi-protocol-file-manager"
+printf '#!/bin/sh\necho mpfm\n' > "$mock_bin"
+chmod +x "$mock_bin"
+
+bash "$package_script" \
+  --os macos \
+  --arch aarch64 \
+  --version 9.9.9 \
+  --binary "$mock_bin" \
+  --out-dir "$tmp_dir/out-macos" \
+  --app-only >/dev/null
+
+test -x "$tmp_dir/out-macos/mpfm.app/Contents/MacOS/multi-protocol-file-manager"
+test -f "$tmp_dir/out-macos/mpfm.app/Contents/Info.plist"
+test -f "$tmp_dir/out-macos/mpfm.app/Contents/Resources/icon.icns"
+assert_contains "$tmp_dir/out-macos/mpfm.app/Contents/Info.plist" "<string>9.9.9</string>"
+assert_contains "$tmp_dir/out-macos/mpfm.app/Contents/Info.plist" "<string>com.mpfm.app</string>"
+
+bash "$package_script" \
+  --os linux \
+  --arch x86_64 \
+  --version 9.9.9 \
+  --binary "$mock_bin" \
+  --out-dir "$tmp_dir/out-linux" >/dev/null
+
+linux_archive="$tmp_dir/out-linux/mpfm-v9.9.9-desktop-linux-x86_64.tar.gz"
+test -f "$linux_archive"
+tar -tzf "$linux_archive" | grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/multi-protocol-file-manager"
+tar -tzf "$linux_archive" | grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/mpfm.desktop"
+tar -tzf "$linux_archive" | grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/icon.png"
 
 echo "[test-release-workflow] OK"
