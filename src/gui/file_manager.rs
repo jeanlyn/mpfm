@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -12,13 +14,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::commands::editor::{self, EditSessionStatus};
-use crate::commands::file::{self, UploadProgressPayload};
+use crate::commands::file::{self, DirectoryStreamUpdate, UploadProgressPayload};
 
 use super::app_view::MpfmApp;
 use super::i18n::{Lang, Strings};
 use super::models::*;
 use super::sidebar::protocol_icon_and_color;
-use super::{lucide, spawn_tokio};
+use super::{lucide, spawn_tokio, tokio_runtime};
 
 #[derive(Clone)]
 struct RemoteFileDragPreview {
@@ -1645,14 +1647,26 @@ impl MpfmApp {
             .justify_between()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(match self.lang {
-                Lang::Zh => format!(
+            .child(match (self.lang, tab.streaming_more) {
+                (Lang::Zh, true) => format!(
+                    "第 {} / {}+ 页 · 已加载 {}+ 项（后台加载中…）",
+                    current_page + 1,
+                    total_pages,
+                    tab.total
+                ),
+                (Lang::En, true) => format!(
+                    "Page {} of {}+ · Loaded {}+ items (loading more…)",
+                    current_page + 1,
+                    total_pages,
+                    tab.total
+                ),
+                (Lang::Zh, false) => format!(
                     "第 {} / {} 页 · 共 {} 项",
                     current_page + 1,
                     total_pages,
                     tab.total
                 ),
-                Lang::En => format!(
+                (Lang::En, false) => format!(
                     "Page {} of {} · {} total",
                     current_page + 1,
                     total_pages,
@@ -1801,7 +1815,8 @@ impl MpfmApp {
             .iter()
             .position(|t| t.connection_id == connection_id)
         {
-            self.tabs.remove(pos);
+            let mut removed = self.tabs.remove(pos);
+            removed.cancel_in_flight_list();
             if self.active_tab_id.as_deref() == Some(connection_id) {
                 self.active_tab_id = self
                     .tabs
@@ -1821,12 +1836,20 @@ impl MpfmApp {
 
     pub fn close_other_tabs(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.active_tab_id.clone() {
+            for tab in &mut self.tabs {
+                if tab.connection_id != id {
+                    tab.cancel_in_flight_list();
+                }
+            }
             self.tabs.retain(|t| t.connection_id == id);
             cx.notify();
         }
     }
 
     pub fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        for tab in &mut self.tabs {
+            tab.cancel_in_flight_list();
+        }
         self.tabs.clear();
         self.active_tab_id = None;
         cx.notify();
@@ -1836,6 +1859,7 @@ impl MpfmApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
+        file::invalidate_directory_cache(&tab.connection_id, &tab.current_path);
         if tab.is_searching {
             self.run_search_async(
                 tab.connection_id,
@@ -1847,7 +1871,14 @@ impl MpfmApp {
                 cx,
             );
         } else {
-            self.load_tab_files(tab.connection_id, tab.current_path, tab.page, window, cx);
+            self.load_tab_files_with_options(
+                tab.connection_id,
+                tab.current_path,
+                tab.page,
+                true,
+                window,
+                cx,
+            );
         }
     }
 
@@ -2047,15 +2078,28 @@ impl MpfmApp {
             tab.page_size = page_size;
             tab.page = 0;
         }
-        self.refresh_active_tab(window, cx);
+        self.goto_active_tab_page(0, window, cx);
     }
 
-    /// 智能分页加载逻辑：先查第一页，若 total <= 100 则切换为 All 模式并加载全量
+    /// 智能加载目录：优先 0ms 命中内存缓存；未命中时流式增量拉取（首屏 1 次请求秒开），
+    /// 后台流式补齐其余条目并写入缓存，切换目录时自动取消旧流。
     pub fn load_tab_files(
         &mut self,
         connection_id: String,
         path: String,
         page: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_tab_files_with_options(connection_id, path, page, false, window, cx);
+    }
+
+    pub fn load_tab_files_with_options(
+        &mut self,
+        connection_id: String,
+        path: String,
+        page: usize,
+        force_refresh: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2066,67 +2110,132 @@ impl MpfmApp {
             .map(|t| t.page_size)
             .unwrap_or(50);
 
+        // 取消该标签页上一次仍在后台执行的流式拉取，并分配新的请求序号防乱序回写
+        let req_id = if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.connection_id == connection_id)
+        {
+            tab.cancel_in_flight_list();
+            tab.list_request_id = tab.list_request_id.wrapping_add(1);
+            tab.current_path = path.clone();
+            tab.page = page;
+            tab.error = None;
+            tab.list_request_id
+        } else {
+            return;
+        };
+
+        // 快路径：非强制刷新且命中已完成内存缓存时同步零延迟渲染，无 loading 闪烁
+        if !force_refresh {
+            if let Some((files, total, _complete)) =
+                file::try_get_cached_directory_page(&connection_id, &path, page, page_size)
+            {
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.connection_id == connection_id)
+                {
+                    tab.files = files;
+                    tab.total = total;
+                    tab.pagination_mode = if total <= PAGINATION_MODE_THRESHOLD && page == 0 {
+                        PaginationMode::All
+                    } else {
+                        PaginationMode::Paginated
+                    };
+                    tab.loading = false;
+                    tab.streaming_more = false;
+                    tab.error = None;
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         if let Some(tab) = self
             .tabs
             .iter_mut()
             .find(|t| t.connection_id == connection_id)
         {
             tab.loading = true;
-            tab.error = None;
-            tab.current_path = path.clone();
-            tab.page = page;
+            tab.streaming_more = false;
+            tab.list_cancel_token = Some(cancel_flag.clone());
         }
         cx.notify();
 
+        let (tx, rx) = async_channel::unbounded::<DirectoryStreamUpdate>();
         let cid = connection_id.clone();
         let p = path.clone();
-        let rx = spawn_tokio(async move {
-            let first = file::list_files_paginated(cid.clone(), p.clone(), page, page_size).await;
-            if !first.success {
-                return Err(first
-                    .error
-                    .unwrap_or_else(|| "加载文件列表失败".to_string()));
-            }
-            let Some(paginated) = first.data else {
-                return Ok((Vec::new(), 0, PaginationMode::All));
-            };
-            if paginated.total <= PAGINATION_MODE_THRESHOLD && page == 0 {
-                if paginated.total <= page_size {
-                    return Ok((paginated.files, paginated.total, PaginationMode::All));
-                }
-                let all = file::list_files(cid, p).await;
-                if all.success {
-                    let files = all.data.unwrap_or_default();
-                    let total = files.len();
-                    return Ok((files, total, PaginationMode::All));
-                }
-            }
-            Ok((paginated.files, paginated.total, PaginationMode::Paginated))
+        let cancel_for_task = cancel_flag.clone();
+        tokio_runtime().spawn(async move {
+            file::stream_directory_page(
+                cid,
+                p,
+                page,
+                page_size,
+                force_refresh,
+                cancel_for_task,
+                tx,
+            )
+            .await;
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(result) = rx.recv().await {
+            while let Ok(update) = rx.recv().await {
+                let mut should_stop = false;
                 let _ = this.update_in(cx, |app, _window, cx| {
-                    if let Some(tab) = app
+                    let Some(tab) = app
                         .tabs
                         .iter_mut()
                         .find(|t| t.connection_id == connection_id)
-                    {
-                        tab.loading = false;
-                        match result {
-                            Ok((files, total, mode)) => {
+                    else {
+                        should_stop = true;
+                        return;
+                    };
+                    if tab.list_request_id != req_id {
+                        should_stop = true;
+                        return;
+                    }
+                    match update {
+                        DirectoryStreamUpdate::Snapshot {
+                            files,
+                            total,
+                            complete,
+                            ..
+                        } => {
+                            tab.loading = false;
+                            tab.streaming_more = !complete;
+                            tab.total = total;
+                            if !files.is_empty() || complete {
                                 tab.files = files;
-                                tab.total = total;
-                                tab.pagination_mode = mode;
-                                tab.error = None;
                             }
-                            Err(err) => {
-                                tab.error = Some(err);
+                            tab.pagination_mode = if complete
+                                && total <= PAGINATION_MODE_THRESHOLD
+                                && tab.page == 0
+                            {
+                                PaginationMode::All
+                            } else {
+                                PaginationMode::Paginated
+                            };
+                            tab.error = None;
+                            if complete {
+                                tab.list_cancel_token = None;
                             }
                         }
-                        cx.notify();
+                        DirectoryStreamUpdate::Error(err) => {
+                            tab.loading = false;
+                            tab.streaming_more = false;
+                            tab.error = Some(err);
+                            tab.list_cancel_token = None;
+                            should_stop = true;
+                        }
                     }
+                    cx.notify();
                 });
+                if should_stop {
+                    break;
+                }
             }
         })
         .detach();
@@ -2143,15 +2252,21 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self
+        let req_id = if let Some(tab) = self
             .tabs
             .iter_mut()
             .find(|t| t.connection_id == connection_id)
         {
+            tab.cancel_in_flight_list();
+            tab.list_request_id = tab.list_request_id.wrapping_add(1);
             tab.loading = true;
+            tab.streaming_more = false;
             tab.error = None;
             tab.page = page;
-        }
+            tab.list_request_id
+        } else {
+            return;
+        };
         cx.notify();
 
         let cid = connection_id.clone();
@@ -2166,6 +2281,9 @@ impl MpfmApp {
                         .iter_mut()
                         .find(|t| t.connection_id == connection_id)
                     {
+                        if tab.list_request_id != req_id {
+                            return;
+                        }
                         tab.loading = false;
                         if let Some(data) = resp.data {
                             tab.files = data.files;

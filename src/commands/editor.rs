@@ -1687,6 +1687,8 @@ async fn finish_session(
         Ok(true) => {
             record.status = EditSessionStatus::Completed;
             record.error = None;
+            let parent = super::cache::parent_cache_path(&target_path);
+            super::cache::invalidate_directory(&record.connection_id, &parent);
             info!("编辑会话已提交: {} -> {}", session_id, target_path);
         }
         Ok(false) => {

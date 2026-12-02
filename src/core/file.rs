@@ -155,6 +155,139 @@ impl FileManager {
         Ok(filtered)
     }
 
+    /// 流式列出目录：使用 OpenDAL `lister_with(...).limit(1000)` 分批拉取并回调进度。
+    ///
+    /// - 首次达到 `first_emit_count` 时立即触发一次回调，使首屏无需等待全量扫描结束；
+    /// - 后续每隔 2,000 条或 350ms 推送一次增量快照；
+    /// - 支持 `cancel` 取消令牌与回调返回 `false` 提前中断，避免切目录后继续消耗远端带宽。
+    pub async fn list_stream_batches<F>(
+        &self,
+        path: &str,
+        first_emit_count: usize,
+        cancel: Option<Arc<AtomicBool>>,
+        mut on_batch: F,
+    ) -> Result<Vec<FileInfo>>
+    where
+        F: FnMut(&[FileInfo], bool) -> bool,
+    {
+        let started_at = std::time::Instant::now();
+        let prefix = normalize_dir_prefix(path);
+        let first_emit_threshold = first_emit_count.max(1);
+
+        let mut lister = self.operator.lister_with(&prefix).limit(1000).await?;
+        let mut accumulated: Vec<FileInfo> = Vec::new();
+        let mut emitted_first = false;
+        let mut first_emit_ms: Option<u128> = None;
+        let mut last_emit_count: usize = 0;
+        let mut last_emit_at = started_at;
+
+        while let Some(entry) = lister.try_next().await? {
+            if is_cancelled(&cancel) {
+                debug!(
+                    "流式列目录已取消: {} (已读取 {} 项, 耗时 {}ms)",
+                    prefix,
+                    accumulated.len(),
+                    started_at.elapsed().as_millis()
+                );
+                return Err(Error::new_cancelled("目录列表加载已取消"));
+            }
+
+            if is_self_referential_dir_entry(&prefix, &entry) {
+                continue;
+            }
+
+            accumulated.push(file_info_from_entry(&entry, entry.metadata()));
+
+            let count = accumulated.len();
+            let should_emit_first = !emitted_first && count >= first_emit_threshold;
+            let should_emit_progress = emitted_first
+                && (count.saturating_sub(last_emit_count) >= 2000
+                    || last_emit_at.elapsed() >= std::time::Duration::from_millis(350));
+
+            if should_emit_first || should_emit_progress {
+                if !emitted_first {
+                    emitted_first = true;
+                    first_emit_ms = Some(started_at.elapsed().as_millis());
+                }
+                last_emit_count = count;
+                last_emit_at = std::time::Instant::now();
+                if !on_batch(&accumulated, false) {
+                    return Err(Error::new_cancelled("目录列表监听端已关闭"));
+                }
+            }
+        }
+
+        let total_ms = started_at.elapsed().as_millis();
+        info!(
+            "流式列出目录完成: {} 共 {} 项 (首屏 {}ms, 总耗时 {}ms)",
+            if prefix.is_empty() { "/" } else { &prefix },
+            accumulated.len(),
+            first_emit_ms.unwrap_or(total_ms),
+            total_ms
+        );
+
+        let _ = on_batch(&accumulated, true);
+        Ok(accumulated)
+    }
+
+    /// 按需为可见分页中的 `FileInfo` 补齐大小与修改时间（主要用于本地 `fs` 后端，
+    /// 避免大目录对全部数万条文件做 `stat`）。
+    pub async fn enrich_file_infos_metadata(&self, mut items: Vec<FileInfo>) -> Vec<FileInfo> {
+        let mut pending: Vec<(usize, String, bool)> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.size.is_none() && item.modified.is_none())
+            .map(|(idx, item)| (idx, item.path.clone(), item.is_dir))
+            .collect();
+
+        if pending.is_empty() {
+            return items;
+        }
+
+        let mut iter = pending.drain(..);
+        let mut tasks: JoinSet<(usize, Option<Metadata>)> = JoinSet::new();
+
+        for _ in 0..METADATA_STAT_CONCURRENCY {
+            let Some((index, path, _)) = iter.next() else {
+                break;
+            };
+            let op = self.operator.clone();
+            tasks.spawn(async move {
+                match op.stat(&path).await {
+                    Ok(meta) => (index, Some(meta)),
+                    Err(err) => {
+                        warn!("无法补齐列表条目 {} 的元数据: {}", path, err);
+                        (index, None)
+                    }
+                }
+            });
+        }
+
+        while let Some(task_result) = tasks.join_next().await {
+            if let Ok((index, Some(meta))) = task_result {
+                if let Some(item) = items.get_mut(index) {
+                    item.is_dir = meta.is_dir();
+                    item.size = meta.is_file().then(|| meta.content_length());
+                    item.modified = meta.last_modified().map(|dt| dt.to_rfc3339());
+                }
+            }
+            if let Some((index, path, _)) = iter.next() {
+                let op = self.operator.clone();
+                tasks.spawn(async move {
+                    match op.stat(&path).await {
+                        Ok(meta) => (index, Some(meta)),
+                        Err(err) => {
+                            warn!("无法补齐列表条目 {} 的元数据: {}", path, err);
+                            (index, None)
+                        }
+                    }
+                });
+            }
+        }
+
+        items
+    }
+
     /// 通过 stat 补齐列表条目的大小和修改时间。
     ///
     /// OpenDAL 的 FS 后端在 list 时只提供基础条目类型；Windows、macOS 和

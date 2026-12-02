@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -176,6 +178,9 @@ pub struct FileTabState {
     pub is_searching: bool,
     pub selected_paths: HashSet<String>,
     pub loading: bool,
+    pub streaming_more: bool,
+    pub list_request_id: u64,
+    pub list_cancel_token: Option<Arc<AtomicBool>>,
     pub error: Option<String>,
     pub active_sessions: Vec<EditSessionResult>,
     pub path_editing: bool,
@@ -197,9 +202,18 @@ impl FileTabState {
             is_searching: false,
             selected_paths: HashSet::new(),
             loading: true,
+            streaming_more: false,
+            list_request_id: 0,
+            list_cancel_token: None,
             error: None,
             active_sessions: Vec::new(),
             path_editing: false,
+        }
+    }
+
+    pub fn cancel_in_flight_list(&mut self) {
+        if let Some(flag) = self.list_cancel_token.take() {
+            flag.store(true, Ordering::Relaxed);
         }
     }
 

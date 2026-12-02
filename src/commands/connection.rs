@@ -55,7 +55,10 @@ pub async fn remove_connection(connection_id: String) -> ApiResponse<bool> {
             .map_err(|e| e.to_string())?;
         Ok(true)
     }) {
-        Ok(result) => ApiResponse::success(result),
+        Ok(result) => {
+            super::cache::invalidate_connection(&connection_id);
+            ApiResponse::success(result)
+        }
         Err(e) => ApiResponse::error(e),
     }
 }
@@ -99,7 +102,10 @@ pub async fn update_connection(
             .ok_or_else(|| "更新后无法找到连接".to_string())?;
         Ok(ConnectionInfo::from(updated_config.clone()))
     }) {
-        Ok(connection_info) => ApiResponse::success(connection_info),
+        Ok(connection_info) => {
+            super::cache::invalidate_connection(&connection_id);
+            ApiResponse::success(connection_info)
+        }
         Err(e) => ApiResponse::error(e),
     }
 }
@@ -122,8 +128,21 @@ pub async fn check_s3_bucket_exists(
 
     match create_protocol("s3", &config) {
         Ok(protocol) => match protocol.create_operator() {
-            Ok(operator) => match operator.list("/").await {
-                Ok(_) => ApiResponse::success(true),
+            Ok(operator) => match operator.lister_with("/").limit(1).await {
+                Ok(mut lister) => {
+                    use futures_util::TryStreamExt;
+                    match lister.try_next().await {
+                        Ok(_) => ApiResponse::success(true),
+                        Err(e) => {
+                            let error_msg = e.to_string().to_lowercase();
+                            if error_msg.contains("nosuchbucket") || error_msg.contains("bucket") {
+                                ApiResponse::success(false)
+                            } else {
+                                ApiResponse::error(format!("检查 bucket 失败: {}", e))
+                            }
+                        }
+                    }
+                }
                 Err(e) => {
                     let error_msg = e.to_string().to_lowercase();
                     if error_msg.contains("nosuchbucket") || error_msg.contains("bucket") {

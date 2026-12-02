@@ -1029,6 +1029,7 @@ impl MpfmApp {
                             *slot = updated;
                         }
                         // 如果该连接标签页已打开，重置路径与导航历史至 `/` 并刷新
+                        let was_open = app.tabs.iter().any(|t| t.connection_id == cid_after);
                         if let Some(tab) =
                             app.tabs.iter_mut().find(|t| t.connection_id == cid_after)
                         {
@@ -1039,7 +1040,16 @@ impl MpfmApp {
                         }
                         app.last_paths.insert(cid_after.clone(), "/".to_string());
                         app.select_or_open_connection(&cid_after, window, cx);
-                        app.load_tab_files(cid_after.clone(), "/".to_string(), 0, window, cx);
+                        if was_open {
+                            app.load_tab_files_with_options(
+                                cid_after.clone(),
+                                "/".to_string(),
+                                0,
+                                true,
+                                window,
+                                cx,
+                            );
+                        }
                         app.sync_menu_bar_snapshot(cx);
                         Self::notify_success(format!("已切换至存储桶: {}", new_bucket), window, cx);
                         cx.notify();

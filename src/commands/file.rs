@@ -12,8 +12,235 @@ use crate::protocols::create_protocol;
 use async_channel::Sender;
 use serde::Serialize;
 
+use super::cache;
 use super::types::{ApiResponse, FileInfo, PaginatedFileList};
 use super::utils::get_connection_config;
+
+/// 流式加载目录时向 UI 推送的快照事件
+#[derive(Debug, Clone)]
+pub enum DirectoryStreamUpdate {
+    Snapshot {
+        files: Vec<FileInfo>,
+        total: usize,
+        complete: bool,
+        from_cache: bool,
+    },
+    Error(String),
+}
+
+/// 同步尝试从内存缓存中直接读取已完成的目录分页（S3 / FTP 等无需额外 stat 的连接可 0ms 命中）。
+pub fn try_get_cached_directory_page(
+    connection_id: &str,
+    path: &str,
+    page: usize,
+    page_size: usize,
+) -> Option<(Vec<FileInfo>, usize, bool)> {
+    let (protocol_type, _) = get_connection_config(connection_id).ok()?;
+    // 本地 fs 可能需要按页补齐 stat 元数据，交给异步路径处理
+    if protocol_type == "fs" {
+        return None;
+    }
+    let cached = cache::get_cached_directory(connection_id, path)?;
+    if !cached.complete {
+        return None;
+    }
+    let total = cached.entries.len();
+    let files = if total <= 100 && page == 0 {
+        cached.entries.as_ref().clone()
+    } else {
+        cache::slice_page(&cached.entries, page, page_size)
+    };
+    Some((files, total, true))
+}
+
+/// 失效单个目录缓存（供刷新与写操作调用）
+pub fn invalidate_directory_cache(connection_id: &str, path: &str) {
+    cache::invalidate_directory(connection_id, path);
+}
+
+/// 失效整个连接的目录与 Operator 缓存
+pub fn invalidate_connection_cache(connection_id: &str) {
+    cache::invalidate_connection(connection_id);
+}
+
+/// 优先命中缓存、否则流式增量拉取目录并推送首屏与完成快照。
+///
+/// - `force_refresh = true` 时强制清除当前目录缓存重新拉取；
+/// - 收到首批数据（1 次 S3 `ListObjectsV2` 请求内）即立刻推送首屏快照；
+/// - 完整拉取结束后写入目录缓存，后续翻页、搜索、前进/后退均可 0ms 命中。
+pub async fn stream_directory_page(
+    connection_id: String,
+    path: String,
+    page: usize,
+    page_size: usize,
+    force_refresh: bool,
+    cancel_flag: Arc<AtomicBool>,
+    tx: Sender<DirectoryStreamUpdate>,
+) {
+    let (protocol_type, config) = match get_connection_config(&connection_id) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let _ = tx.send(DirectoryStreamUpdate::Error(e)).await;
+            return;
+        }
+    };
+
+    let operator = match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
+        Ok(op) => op,
+        Err(e) => {
+            let _ = tx
+                .send(DirectoryStreamUpdate::Error(format!(
+                    "创建连接客户端失败: {}",
+                    e
+                )))
+                .await;
+            return;
+        }
+    };
+
+    let is_fs = protocol_type == "fs";
+    let file_manager = FileManager::new(operator);
+
+    if force_refresh {
+        cache::invalidate_directory(&connection_id, &path);
+    } else if let Some(cached) = cache::get_cached_directory(&connection_id, &path) {
+        if cached.complete {
+            let total = cached.entries.len();
+            let raw_files = if total <= 100 && page == 0 {
+                cached.entries.as_ref().clone()
+            } else {
+                cache::slice_page(&cached.entries, page, page_size)
+            };
+            let files = if is_fs {
+                enrich_cmd_file_infos(&file_manager, raw_files).await
+            } else {
+                raw_files
+            };
+            let _ = tx
+                .send(DirectoryStreamUpdate::Snapshot {
+                    files,
+                    total,
+                    complete: true,
+                    from_cache: true,
+                })
+                .await;
+            return;
+        }
+    }
+
+    // 首屏推送阈值：确保第 1 次 S3 1000 条响应内立即触发首屏渲染
+    let first_emit_count = ((page + 1) * page_size.max(1)).clamp(100, 500);
+    let tx_batch = tx.clone();
+    let cid_batch = connection_id.clone();
+    let path_batch = path.clone();
+    let mut emitted_first_page = false;
+
+    let stream_res = file_manager
+        .list_stream_batches(
+            &path,
+            first_emit_count,
+            Some(cancel_flag.clone()),
+            |raw, is_final| {
+                if is_final {
+                    return true;
+                }
+                let total = raw.len();
+                // 仅在首次推送或尚未覆盖请求页时做切片并推送文件列表，避免大目录后台扫描时反复全量排序
+                if !emitted_first_page {
+                    emitted_first_page = true;
+                    let mut sorted_first: Vec<FileInfo> =
+                        raw.iter().cloned().map(Into::into).collect();
+                    cache::sort_file_infos(&mut sorted_first);
+                    let page_files = cache::slice_page(&sorted_first, page, page_size);
+                    cache::put_cached_directory(
+                        &cid_batch,
+                        &path_batch,
+                        Arc::new(sorted_first),
+                        false,
+                    );
+                    return tx_batch
+                        .try_send(DirectoryStreamUpdate::Snapshot {
+                            files: page_files,
+                            total,
+                            complete: false,
+                            from_cache: false,
+                        })
+                        .is_ok();
+                }
+
+                // 后续增量仅更新已加载总数，保持首屏列表稳定不抖动
+                tx_batch
+                    .try_send(DirectoryStreamUpdate::Snapshot {
+                        files: Vec::new(),
+                        total,
+                        complete: false,
+                        from_cache: false,
+                    })
+                    .is_ok()
+            },
+        )
+        .await;
+
+    match stream_res {
+        Ok(all_raw) => {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut all_files: Vec<FileInfo> = all_raw.into_iter().map(Into::into).collect();
+            cache::sort_file_infos(&mut all_files);
+            let total = all_files.len();
+            let shared = Arc::new(all_files);
+            cache::put_cached_directory(&connection_id, &path, shared.clone(), true);
+
+            let raw_page = if total <= 100 && page == 0 {
+                shared.as_ref().clone()
+            } else {
+                cache::slice_page(&shared, page, page_size)
+            };
+            let files = if is_fs {
+                enrich_cmd_file_infos(&file_manager, raw_page).await
+            } else {
+                raw_page
+            };
+            let _ = tx
+                .send(DirectoryStreamUpdate::Snapshot {
+                    files,
+                    total,
+                    complete: true,
+                    from_cache: false,
+                })
+                .await;
+        }
+        Err(e) if e.is_cancelled() => {}
+        Err(e) => {
+            let _ = tx
+                .send(DirectoryStreamUpdate::Error(format!(
+                    "加载文件列表失败: {}",
+                    e
+                )))
+                .await;
+        }
+    }
+}
+
+async fn enrich_cmd_file_infos(file_manager: &FileManager, files: Vec<FileInfo>) -> Vec<FileInfo> {
+    let core_items: Vec<crate::core::file::FileInfo> = files
+        .into_iter()
+        .map(|f| crate::core::file::FileInfo {
+            name: f.name,
+            path: f.path,
+            is_dir: f.is_dir,
+            size: f.size,
+            modified: f.modified,
+        })
+        .collect();
+    file_manager
+        .enrich_file_infos_metadata(core_items)
+        .await
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
 
 /// 全局上传取消令牌表：uploadId -> 取消标志。
 /// 上传开始时注册，上传结束（成功/失败/取消）后移除。
@@ -347,24 +574,44 @@ fn format_download_curl_command(
 
 pub async fn list_files(connection_id: String, path: String) -> ApiResponse<Vec<FileInfo>> {
     match get_connection_config(&connection_id) {
-        Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
-            Ok(protocol) => match protocol.create_operator() {
+        Ok((protocol_type, config)) => {
+            match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
+                    if let Some(cached) = cache::get_cached_directory(&connection_id, &path) {
+                        if cached.complete {
+                            let files = if protocol_type == "fs" {
+                                enrich_cmd_file_infos(
+                                    &file_manager,
+                                    cached.entries.as_ref().clone(),
+                                )
+                                .await
+                            } else {
+                                cached.entries.as_ref().clone()
+                            };
+                            return ApiResponse::success(files);
+                        }
+                    }
                     match file_manager.list(&path).await {
                         Ok(entries) => {
-                            let files =
+                            let mut files =
                                 entries_to_file_info(&file_manager, entries, protocol_type == "fs")
                                     .await;
+                            cache::sort_file_infos(&mut files);
+                            cache::put_cached_directory(
+                                &connection_id,
+                                &path,
+                                Arc::new(files.clone()),
+                                true,
+                            );
                             ApiResponse::success(files)
                         }
                         Err(e) => ApiResponse::error(format!("列出文件失败: {}", e)),
                     }
                 }
                 Err(e) => ApiResponse::error(format!("创建操作符失败: {}", e)),
-            },
-            Err(e) => ApiResponse::error(format!("创建协议失败: {}", e)),
-        },
+            }
+        }
         Err(e) => ApiResponse::error(e),
     }
 }
@@ -376,15 +623,49 @@ pub async fn list_files_paginated(
     page_size: usize,
 ) -> ApiResponse<PaginatedFileList> {
     match get_connection_config(&connection_id) {
-        Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
-            Ok(protocol) => match protocol.create_operator() {
+        Ok((protocol_type, config)) => {
+            match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
-                    match file_manager.list_paginated(&path, page, page_size).await {
-                        Ok((entries, total)) => {
-                            let files =
-                                entries_to_file_info(&file_manager, entries, protocol_type == "fs")
-                                    .await;
+                    if let Some(cached) = cache::get_cached_directory(&connection_id, &path) {
+                        if cached.complete {
+                            let total = cached.entries.len();
+                            let raw_files = cache::slice_page(&cached.entries, page, page_size);
+                            let files = if protocol_type == "fs" {
+                                enrich_cmd_file_infos(&file_manager, raw_files).await
+                            } else {
+                                raw_files
+                            };
+                            return ApiResponse::success(PaginatedFileList {
+                                files,
+                                total,
+                                page,
+                                page_size,
+                                has_more: (page + 1) * page_size < total,
+                            });
+                        }
+                    }
+
+                    match file_manager.list(&path).await {
+                        Ok(entries) => {
+                            let mut all_files: Vec<FileInfo> =
+                                entries.into_iter().map(Into::into).collect();
+                            cache::sort_file_infos(&mut all_files);
+                            let total = all_files.len();
+                            let shared = Arc::new(all_files);
+                            cache::put_cached_directory(
+                                &connection_id,
+                                &path,
+                                shared.clone(),
+                                true,
+                            );
+
+                            let raw_files = cache::slice_page(&shared, page, page_size);
+                            let files = if protocol_type == "fs" {
+                                enrich_cmd_file_infos(&file_manager, raw_files).await
+                            } else {
+                                raw_files
+                            };
 
                             let paginated_list = PaginatedFileList {
                                 files,
@@ -400,9 +681,8 @@ pub async fn list_files_paginated(
                     }
                 }
                 Err(e) => ApiResponse::error(format!("创建操作符失败: {}", e)),
-            },
-            Err(e) => ApiResponse::error(format!("创建协议失败: {}", e)),
-        },
+            }
+        }
         Err(e) => ApiResponse::error(e),
     }
 }
@@ -461,6 +741,8 @@ pub async fn upload_file(
 
                     match result {
                         Ok(_) => {
+                            let parent = cache::parent_cache_path(&remote_path);
+                            cache::invalidate_directory(&connection_id, &parent);
                             let total_size = known_total.lock().map(|t| *t).unwrap_or(0u64);
                             let file_name = std::path::Path::new(&local_path)
                                 .file_name()
@@ -590,6 +872,9 @@ pub async fn upload_directory(
 
                     match result {
                         Ok(res) => {
+                            let parent = cache::parent_cache_path(&remote_base_path);
+                            cache::invalidate_directory(&connection_id, &parent);
+                            cache::invalidate_directory_subtree(&connection_id, &remote_base_path);
                             // 部分失败也视为整体失败，但在 error 中说明成功/失败明细，
                             // 便于界面区分"全部成功"与"部分成功"。
                             let payload_error = if res.is_full_success() {
@@ -776,7 +1061,12 @@ pub async fn delete_file(connection_id: String, path: String) -> ApiResponse<boo
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
                     match file_manager.delete(&path).await {
-                        Ok(_) => ApiResponse::success(true),
+                        Ok(_) => {
+                            let parent = cache::parent_cache_path(&path);
+                            cache::invalidate_directory(&connection_id, &parent);
+                            cache::invalidate_directory_subtree(&connection_id, &path);
+                            ApiResponse::success(true)
+                        }
                         Err(e) => ApiResponse::error(format!("删除文件失败: {}", e)),
                     }
                 }
@@ -800,7 +1090,11 @@ pub async fn create_directory(connection_id: String, path: String) -> ApiRespons
                         format!("{}/", path)
                     };
                     match file_manager.create_dir(&dir_path).await {
-                        Ok(_) => ApiResponse::success(true),
+                        Ok(_) => {
+                            let parent = cache::parent_cache_path(&dir_path);
+                            cache::invalidate_directory(&connection_id, &parent);
+                            ApiResponse::success(true)
+                        }
                         Err(e) => ApiResponse::error(format!("创建目录失败: {}", e)),
                     }
                 }
@@ -950,36 +1244,73 @@ pub async fn search_files(
     page_size: usize,
 ) -> ApiResponse<PaginatedFileList> {
     match get_connection_config(&connection_id) {
-        Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
-            Ok(protocol) => match protocol.create_operator() {
+        Ok((protocol_type, config)) => {
+            match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
-                    match file_manager
-                        .search_paginated(&path, &query, page, page_size)
-                        .await
+                    let entries = if let Some(cached) =
+                        cache::get_cached_directory(&connection_id, &path)
                     {
-                        Ok((entries, total)) => {
-                            let files =
-                                entries_to_file_info(&file_manager, entries, protocol_type == "fs")
-                                    .await;
-
-                            let paginated_list = PaginatedFileList {
-                                files,
-                                total,
-                                page,
-                                page_size,
-                                has_more: (page + 1) * page_size < total,
-                            };
-
-                            ApiResponse::success(paginated_list)
+                        if cached.complete {
+                            cached.entries
+                        } else {
+                            match file_manager.list(&path).await {
+                                Ok(raw) => {
+                                    let mut all: Vec<FileInfo> =
+                                        raw.into_iter().map(Into::into).collect();
+                                    cache::sort_file_infos(&mut all);
+                                    let shared = Arc::new(all);
+                                    cache::put_cached_directory(
+                                        &connection_id,
+                                        &path,
+                                        shared.clone(),
+                                        true,
+                                    );
+                                    shared
+                                }
+                                Err(e) => {
+                                    return ApiResponse::error(format!("搜索文件失败: {}", e))
+                                }
+                            }
                         }
-                        Err(e) => ApiResponse::error(format!("搜索文件失败: {}", e)),
-                    }
+                    } else {
+                        match file_manager.list(&path).await {
+                            Ok(raw) => {
+                                let mut all: Vec<FileInfo> =
+                                    raw.into_iter().map(Into::into).collect();
+                                cache::sort_file_infos(&mut all);
+                                let shared = Arc::new(all);
+                                cache::put_cached_directory(
+                                    &connection_id,
+                                    &path,
+                                    shared.clone(),
+                                    true,
+                                );
+                                shared
+                            }
+                            Err(e) => return ApiResponse::error(format!("搜索文件失败: {}", e)),
+                        }
+                    };
+
+                    let (raw_files, total) =
+                        cache::search_slice_page(&entries, &query, page, page_size);
+                    let files = if protocol_type == "fs" {
+                        enrich_cmd_file_infos(&file_manager, raw_files).await
+                    } else {
+                        raw_files
+                    };
+
+                    ApiResponse::success(PaginatedFileList {
+                        files,
+                        total,
+                        page,
+                        page_size,
+                        has_more: (page + 1) * page_size < total,
+                    })
                 }
                 Err(e) => ApiResponse::error(format!("创建操作符失败: {}", e)),
-            },
-            Err(e) => ApiResponse::error(format!("创建协议失败: {}", e)),
-        },
+            }
+        }
         Err(e) => ApiResponse::error(e),
     }
 }
@@ -1196,6 +1527,11 @@ pub async fn copy_files_between_connections(
     for (index, (src_path, dst_path)) in copy_items.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
             remove_upload_cancel_token(&upload_id);
+            if copied_count > 0 {
+                cache::invalidate_directory_subtree(&target_connection_id, &target_base_path);
+                let parent = cache::parent_cache_path(&target_base_path);
+                cache::invalidate_directory(&target_connection_id, &parent);
+            }
             emit_upload_progress(
                 &progress_tx,
                 UploadProgressPayload {
@@ -1253,6 +1589,11 @@ pub async fn copy_files_between_connections(
             Err(e) if e.is_cancelled() => {
                 failed_count += 1;
                 remove_upload_cancel_token(&upload_id);
+                if copied_count > 0 {
+                    cache::invalidate_directory_subtree(&target_connection_id, &target_base_path);
+                    let parent = cache::parent_cache_path(&target_base_path);
+                    cache::invalidate_directory(&target_connection_id, &parent);
+                }
                 emit_upload_progress(
                     &progress_tx,
                     UploadProgressPayload {
@@ -1303,6 +1644,11 @@ pub async fn copy_files_between_connections(
     }
 
     remove_upload_cancel_token(&upload_id);
+    if copied_count > 0 {
+        cache::invalidate_directory_subtree(&target_connection_id, &target_base_path);
+        let parent = cache::parent_cache_path(&target_base_path);
+        cache::invalidate_directory(&target_connection_id, &parent);
+    }
     emit_upload_progress(
         &progress_tx,
         UploadProgressPayload {
