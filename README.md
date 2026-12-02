@@ -194,7 +194,7 @@ pnpm run release -- --dry-run 0.2.4
 ```
 
 What happens after pushing `v*` tags:
-- `release.yml` builds macOS (`.dmg`), Linux (`.tar.gz`), and Windows (NSIS installer `-setup.exe` + portable `.zip`) desktop packages
+- `release.yml` builds macOS (`.dmg`), Linux (`.deb`, `.rpm`, and portable `.tar.gz`), and Windows (NSIS installer `-setup.exe` + portable `.zip`) desktop packages
 - `release.yml` also attaches the `main_cli` archives and `SHA256SUMS.txt` to the same draft release
 
 ## 🐛 Troubleshooting

@@ -246,6 +246,37 @@ fn is_windows_nsis_install() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
+fn detect_linux_system_package_ext() -> Option<&'static str> {
+    use std::process::Command;
+
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    // 便携解压到可写目录时继续使用 tar.gz 原地热替换
+    if dir_is_writable(exe_dir) {
+        return None;
+    }
+    if Command::new("dpkg")
+        .arg("-S")
+        .arg(&exe)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some("deb");
+    }
+    if Command::new("rpm")
+        .arg("-qf")
+        .arg(&exe)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some("rpm");
+    }
+    None
+}
+
 pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
@@ -370,7 +401,16 @@ pub async fn check_for_updates() -> Result<UpdateCheckOutcome, String> {
                 select_desktop_asset(&assets, &latest_version, os, arch, ext)
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(pkg_ext) = detect_linux_system_package_ext() {
+                select_desktop_asset(&assets, &latest_version, os, arch, pkg_ext)
+                    .or_else(|| select_desktop_asset(&assets, &latest_version, os, arch, ext))
+            } else {
+                select_desktop_asset(&assets, &latest_version, os, arch, ext)
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             select_desktop_asset(&assets, &latest_version, os, arch, ext)
         }
@@ -746,6 +786,31 @@ fn find_app_in_dir(dir: &Path) -> Option<PathBuf> {
 fn install_linux_tarball(archive_path: &Path) -> Result<InstallOutcome, String> {
     use std::process::Command;
 
+    let ext = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("deb" | "rpm")) {
+        if let Some(parent) = archive_path.parent() {
+            let _ = Command::new("xdg-open").arg(parent).spawn();
+        }
+        let hint = if ext.as_deref() == Some("deb") {
+            format!(
+                "已下载 DEB 安装包，请运行：sudo apt install {}",
+                archive_path.display()
+            )
+        } else {
+            format!(
+                "已下载 RPM 安装包，请运行：sudo dnf install {}",
+                archive_path.display()
+            )
+        };
+        return Ok(InstallOutcome::OpenedInstaller {
+            path: archive_path.to_path_buf(),
+            reason: hint,
+        });
+    }
+
     let current_exe =
         std::env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?;
     let exe_dir = current_exe
@@ -1043,6 +1108,16 @@ mod tests {
                 size: 100,
             },
             ReleaseAssetInfo {
+                name: "mpfm-v0.4.1-desktop-linux-x86_64.deb".to_string(),
+                download_url: "https://example.com/linux.deb".to_string(),
+                size: 100,
+            },
+            ReleaseAssetInfo {
+                name: "mpfm-v0.4.1-desktop-linux-x86_64.rpm".to_string(),
+                download_url: "https://example.com/linux.rpm".to_string(),
+                size: 100,
+            },
+            ReleaseAssetInfo {
                 name: "mpfm-v0.4.1-desktop-windows-x86_64.zip".to_string(),
                 download_url: "https://example.com/win.zip".to_string(),
                 size: 100,
@@ -1065,6 +1140,18 @@ mod tests {
                 .map(|a| a.name)
                 .as_deref(),
             Some("mpfm-v0.4.1-desktop-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            select_desktop_asset(&assets, "0.4.1", "linux", "x86_64", "deb")
+                .map(|a| a.name)
+                .as_deref(),
+            Some("mpfm-v0.4.1-desktop-linux-x86_64.deb")
+        );
+        assert_eq!(
+            select_desktop_asset(&assets, "0.4.1", "linux", "x86_64", "rpm")
+                .map(|a| a.name)
+                .as_deref(),
+            Some("mpfm-v0.4.1-desktop-linux-x86_64.rpm")
         );
         assert_eq!(
             select_desktop_asset(&assets, "0.4.1", "windows", "x86_64", "zip")

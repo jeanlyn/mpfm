@@ -81,6 +81,10 @@ win_installer_upload = desktop_job.fetch("steps").find { |step| step["name"] == 
 expected_win_installer_path = 'dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}-setup.exe'
 abort "Windows installer upload step is missing or not canonical" unless win_installer_upload&.fetch("if", nil) == "runner.os == 'Windows'" && win_installer_upload.dig("with", "path") == expected_win_installer_path
 
+linux_pkg_upload = desktop_job.fetch("steps").find { |step| step["name"] == "Upload Linux desktop installers" }
+linux_pkg_path = linux_pkg_upload&.dig("with", "path").to_s
+abort "Linux DEB/RPM upload step is missing or incomplete" unless linux_pkg_upload&.fetch("if", nil) == "matrix.asset_os == 'linux'" && linux_pkg_path.include?(".deb") && linux_pkg_path.include?(".rpm")
+
 cli_job = jobs.fetch("build-cli")
 cli_rows = cli_job.fetch("strategy").fetch("matrix").fetch("include")
 cli_actual = cli_rows.map do |row|
@@ -107,6 +111,7 @@ abort "publish-release must wait for all build jobs" unless publish_job["needs"]
 RUBY
 
 assert_contains "$release_workflow" "bash ./scripts/package-desktop.sh"
+assert_contains "$release_workflow" '--formats "tar.gz,deb,rpm"'
 assert_contains "$release_workflow" "./scripts/package-desktop.ps1"
 assert_contains "$release_workflow" "SHA256SUMS.txt"
 assert_contains "$release_workflow" 'mpfm-v${VERSION}-cli-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.tar.gz'
@@ -176,5 +181,43 @@ linux_archive_entries="$(tar -tzf "$linux_archive")"
 grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/multi-protocol-file-manager" <<< "$linux_archive_entries"
 grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/mpfm.desktop" <<< "$linux_archive_entries"
 grep -Fq "mpfm-v9.9.9-desktop-linux-x86_64/icon.png" <<< "$linux_archive_entries"
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+  bash "$package_script" \
+    --os linux \
+    --arch x86_64 \
+    --version 9.9.9 \
+    --binary "$mock_bin" \
+    --out-dir "$tmp_dir/out-linux-deb" \
+    --formats deb >/dev/null
+
+  deb_pkg="$tmp_dir/out-linux-deb/mpfm-v9.9.9-desktop-linux-x86_64.deb"
+  test -f "$deb_pkg"
+  deb_entries="$(dpkg-deb -c "$deb_pkg")"
+  grep -Fq "/usr/bin/multi-protocol-file-manager" <<< "$deb_entries"
+  grep -Fq "/usr/bin/mpfm" <<< "$deb_entries"
+  grep -Fq "/usr/share/applications/mpfm.desktop" <<< "$deb_entries"
+  grep -Fq "/usr/share/icons/hicolor/256x256/apps/mpfm.png" <<< "$deb_entries"
+fi
+
+if command -v rpmbuild >/dev/null 2>&1; then
+  bash "$package_script" \
+    --os linux \
+    --arch x86_64 \
+    --version 9.9.9 \
+    --binary "$mock_bin" \
+    --out-dir "$tmp_dir/out-linux-rpm" \
+    --formats rpm >/dev/null
+
+  rpm_pkg="$tmp_dir/out-linux-rpm/mpfm-v9.9.9-desktop-linux-x86_64.rpm"
+  test -f "$rpm_pkg"
+  if command -v rpm >/dev/null 2>&1; then
+    rpm_entries="$(rpm -qpl "$rpm_pkg")"
+    grep -Fq "/usr/bin/multi-protocol-file-manager" <<< "$rpm_entries"
+    grep -Fq "/usr/bin/mpfm" <<< "$rpm_entries"
+    grep -Fq "/usr/share/applications/mpfm.desktop" <<< "$rpm_entries"
+    grep -Fq "/usr/share/icons/hicolor/256x256/apps/mpfm.png" <<< "$rpm_entries"
+  fi
+fi
 
 echo "[test-release-workflow] OK"

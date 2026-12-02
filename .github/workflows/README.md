@@ -41,7 +41,7 @@
 3. `build-desktop`：并行构建并打包全平台 GPUI 原生桌面应用：
    - macOS Apple Silicon `dmg`（内含 `mpfm.app` 与 `/Applications` 快捷链接，带 ad-hoc 签名）
    - macOS Intel `dmg`
-   - Linux x86_64 `tar.gz`（含可执行文件、`mpfm.desktop` 与 `icon.png`）
+   - Linux x86_64 `deb`（Debian/Ubuntu）、`rpm`（Fedora/RHEL/Rocky/openSUSE）与 `tar.gz`（通用便携包，内置 `mpfm.desktop` 与多尺寸图标）
    - Windows x86_64 `setup.exe`（NSIS 安装程序，内置应用图标、开始菜单/桌面快捷方式与系统卸载项）与 `zip`（便携包）
 4. `build-cli`：并行构建 6 个目标平台的 `main_cli` 压缩包：
    - `x86_64-unknown-linux-musl`
@@ -57,6 +57,8 @@
 所有下载产物统一采用 `mpfm-v{version}-{type}-{os}-{arch}.{extension}`，例如：
 - `mpfm-v0.4.0-desktop-macos-aarch64.dmg`
 - `mpfm-v0.4.0-desktop-macos-x86_64.dmg`
+- `mpfm-v0.4.0-desktop-linux-x86_64.deb`
+- `mpfm-v0.4.0-desktop-linux-x86_64.rpm`
 - `mpfm-v0.4.0-desktop-linux-x86_64.tar.gz`
 - `mpfm-v0.4.0-desktop-windows-x86_64-setup.exe`
 - `mpfm-v0.4.0-desktop-windows-x86_64.zip`

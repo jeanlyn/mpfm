@@ -54,7 +54,8 @@ jobs:
             libfontconfig1-dev \
             libfreetype6-dev \
             libvulkan-dev \
-            libzstd-dev
+            libzstd-dev \
+            rpm
 
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -104,7 +105,8 @@ jobs:
             libfontconfig1-dev \
             libfreetype6-dev \
             libvulkan-dev \
-            libzstd-dev
+            libzstd-dev \
+            rpm
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable

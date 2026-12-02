@@ -130,7 +130,8 @@ jobs:
             libfontconfig1-dev \
             libfreetype6-dev \
             libvulkan-dev \
-            libzstd-dev
+            libzstd-dev \
+            rpm
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -169,12 +170,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${{ matrix.asset_os }}" = "linux" ]; then
+            EXTRA_ARGS+=(--formats "tar.gz,deb,rpm")
+          fi
           bash ./scripts/package-desktop.sh \
             --os "${{ matrix.asset_os }}" \
             --arch "${{ matrix.asset_arch }}" \
             --version "${{ needs.check-version.outputs.version }}" \
             --binary "target/${{ matrix.rust_target }}/release/multi-protocol-file-manager" \
-            --out-dir dist
+            --out-dir dist \
+            "${EXTRA_ARGS[@]}"
 
       - name: Package desktop artifact (Windows)
         if: runner.os == 'Windows'
@@ -191,6 +197,16 @@ jobs:
         with:
           name: desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}
           path: dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.${{ matrix.artifact_ext }}
+          if-no-files-found: error
+
+      - name: Upload Linux desktop installers
+        if: matrix.asset_os == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}-packages
+          path: |
+            dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.deb
+            dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.rpm
           if-no-files-found: error
 
       - name: Upload Windows desktop installer
