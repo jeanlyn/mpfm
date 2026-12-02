@@ -109,6 +109,9 @@ impl MpfmApp {
     /// 用户主动触发检查更新（菜单栏 / 设置 / 关于 / 命令面板 / 徽章点击）
     pub fn check_for_updates_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_modal_open = true;
+        self.edit_sessions_popover_open = false;
+        self.command_palette_open = false;
+        self.focus_handle.focus(window, cx);
 
         if matches!(
             self.update_state,

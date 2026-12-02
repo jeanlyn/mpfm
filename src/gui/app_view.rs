@@ -42,7 +42,9 @@ pub struct MpfmApp {
     pub preview: Option<PreviewModalState>,
     pub update_state: AppUpdateState,
     pub update_modal_open: bool,
+    pub edit_sessions_popover_open: bool,
     pub command_palette_open: bool,
+    pub focus_handle: FocusHandle,
     pub command_palette_input: Entity<InputState>,
     pub sidebar_filter_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
@@ -157,6 +159,9 @@ impl MpfmApp {
             },
         ));
 
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
         let mut app = Self {
             settings,
             lang,
@@ -175,7 +180,9 @@ impl MpfmApp {
             preview: None,
             update_state: AppUpdateState::Idle,
             update_modal_open: false,
+            edit_sessions_popover_open: false,
             command_palette_open: false,
+            focus_handle,
             command_palette_input,
             sidebar_filter_input,
             search_input,
@@ -189,13 +196,37 @@ impl MpfmApp {
         app
     }
 
+    pub fn has_any_overlay_open(&self) -> bool {
+        self.command_palette_open
+            || self.edit_sessions_popover_open
+            || self.update_modal_open
+            || self.preview.is_some()
+            || self.batch_conflict.is_some()
+            || self.edit_conflict.is_some()
+            || self.active_tab().map(|t| t.path_editing).unwrap_or(false)
+    }
+
     pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.command_palette_open = !self.command_palette_open;
         if self.command_palette_open {
+            self.edit_sessions_popover_open = false;
             self.command_palette_input.update(cx, |s, cx| {
                 s.set_value("", window, cx);
                 s.focus(window, cx);
             });
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_edit_sessions_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_sessions_popover_open = !self.edit_sessions_popover_open;
+        if self.edit_sessions_popover_open {
+            self.command_palette_open = false;
+            self.focus_handle.focus(window, cx);
+            // 打开面板时刷新一次最新外部编辑状态（检测是否已保存修改）
+            self.refresh_edit_sessions_async(None, window, cx);
         }
         cx.notify();
     }
@@ -203,6 +234,9 @@ impl MpfmApp {
     pub fn close_top_overlay(&mut self, cx: &mut Context<Self>) {
         if self.command_palette_open {
             self.command_palette_open = false;
+            cx.notify();
+        } else if self.edit_sessions_popover_open {
+            self.edit_sessions_popover_open = false;
             cx.notify();
         } else if self.update_modal_open {
             if !matches!(self.update_state, AppUpdateState::Installing { .. }) {
@@ -223,6 +257,29 @@ impl MpfmApp {
                 tab.path_editing = false;
                 cx.notify();
             }
+        }
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" && self.has_any_overlay_open() {
+            self.close_top_overlay(cx);
+            self.focus_handle.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.preview.is_some()
+            && !self.command_palette_open
+            && !self.edit_sessions_popover_open
+            && !self.update_modal_open
+            && self.handle_preview_key_down(event, window, cx)
+        {
+            cx.stop_propagation();
         }
     }
 
@@ -622,24 +679,47 @@ impl MpfmApp {
                         .items_center()
                         .gap_1()
                         .when(active_edit_count > 0, |el| {
+                            let badge_label = if active_edit_count == 1 {
+                                let fname = &self.all_active_sessions[0].file_name;
+                                match self.lang {
+                                    Lang::Zh => format!("编辑中 · {}", fname),
+                                    Lang::En => format!("Editing · {}", fname),
+                                }
+                            } else {
+                                match self.lang {
+                                    Lang::Zh => format!("{} 个文件编辑中", active_edit_count),
+                                    Lang::En => format!("{} files editing", active_edit_count),
+                                }
+                            };
+                            let tooltip_list = self
+                                .all_active_sessions
+                                .iter()
+                                .map(|sess| {
+                                    let conn_name = self
+                                        .connection_by_id(&sess.connection_id)
+                                        .map(|c| c.name.as_str())
+                                        .unwrap_or(&sess.connection_id);
+                                    format!(
+                                        "{} ({} · {})",
+                                        sess.file_name, conn_name, sess.remote_path
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
                             el.child(
-                                div()
-                                    .id("titlebar-active-edits")
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(theme.warning.opacity(0.15))
+                                Button::new("titlebar-active-edits")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(lucide("pencil").text_color(theme.warning))
+                                    .label(badge_label)
+                                    .tooltip(tooltip_list)
+                                    .bg(theme.warning.opacity(0.14))
                                     .text_color(theme.warning)
-                                    .text_xs()
-                                    .hover(|st| st.bg(theme.warning.opacity(0.24)))
+                                    .rounded_full()
+                                    .max_w(px(210.0))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_command_palette(window, cx);
-                                    }))
-                                    .child(match self.lang {
-                                        Lang::Zh => format!("{} 编辑中", active_edit_count),
-                                        Lang::En => format!("{} editing", active_edit_count),
-                                    }),
+                                        this.toggle_edit_sessions_popover(window, cx);
+                                    })),
                             )
                         })
                         .when_some(transfer_badge, |el, text| {
@@ -710,6 +790,307 @@ impl MpfmApp {
                         ),
                 ),
         )
+    }
+
+    /// 右上角“编辑中”弹窗面板：清晰列出所有外部编辑会话（文件名、连接、完整远端路径、编辑器、定位/重新打开/完成上传/放弃）
+    fn render_edit_sessions_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let s = Strings(self.lang);
+        let sessions = self.all_active_sessions.clone();
+
+        div()
+            .id("edit-sessions-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.edit_sessions_popover_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("edit-sessions-popover-card")
+                    .absolute()
+                    .top(px(42.0))
+                    .right(px(16.0))
+                    .w(px(460.0))
+                    .max_h(px(460.0))
+                    .rounded_xl()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // 头部
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(theme.border.opacity(0.65))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(lucide("pencil").xsmall().text_color(theme.warning))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(match self.lang {
+                                                Lang::Zh => {
+                                                    format!("正在编辑的文件 ({})", sessions.len())
+                                                }
+                                                Lang::En => {
+                                                    format!(
+                                                        "Active Edit Sessions ({})",
+                                                        sessions.len()
+                                                    )
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(theme.muted)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child("⇧⌘E"),
+                                    )
+                                    .child(
+                                        Button::new("edit-popover-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(lucide("x"))
+                                            .tooltip(s.pick("关闭 (Esc)", "Close (Esc)"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.edit_sessions_popover_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // 内容列表
+                    .child(if sessions.is_empty() {
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                s.pick("当前没有进行中的外部编辑会话", "No active edit sessions"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("edit-sessions-popover-scroll")
+                            .flex_1()
+                            .max_h(px(390.0))
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_shrink_0()
+                                    .p_2()
+                                    .gap_2()
+                                    .children(sessions.into_iter().enumerate().map(
+                                        |(idx, sess)| {
+                                            let conn_info =
+                                                self.connection_by_id(&sess.connection_id);
+                                            let conn_label = conn_info
+                                                .map(|c| {
+                                                    format!(
+                                                        "[{}] {}",
+                                                        c.protocol_type.to_uppercase(),
+                                                        c.name
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| sess.connection_id.clone());
+                                            let cid_jump = sess.connection_id.clone();
+                                            let rp_jump = sess.remote_path.clone();
+                                            let sid_reopen = sess.session_id.clone();
+                                            let sid_finish = sess.session_id.clone();
+                                            let sid_abandon = sess.session_id.clone();
+
+                                            div()
+                                        .id(("edit-sess-card", idx))
+                                        .flex_shrink_0()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .bg(theme.sidebar)
+                                        .border_1()
+                                        .border_color(theme.border.opacity(0.65))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.foreground)
+                                                                .truncate()
+                                                                .child(sess.file_name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(6.0))
+                                                                .py(px(1.0))
+                                                                .rounded_full()
+                                                                .bg(if sess.dirty {
+                                                                    theme.warning.opacity(0.18)
+                                                                } else {
+                                                                    theme.muted
+                                                                })
+                                                                .text_color(if sess.dirty {
+                                                                    theme.warning
+                                                                } else {
+                                                                    theme.muted_foreground
+                                                                })
+                                                                .text_size(px(10.0))
+                                                                .child(if sess.dirty {
+                                                                    s.pick("已修改", "Modified")
+                                                                } else {
+                                                                    s.pick("编辑中", "Editing")
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(sess.editor_name.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    conn_label, sess.remote_path
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(("edit-pop-jump", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(lucide("folder-open"))
+                                                        .label(s.pick("定位文件", "Locate"))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.jump_to_edit_session(
+                                                                    &cid_jump, &rp_jump, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("edit-pop-reopen", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(lucide("external-link"))
+                                                        .tooltip(s.reopen_edit())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.reopen_edit_session_by_id(
+                                                                    sid_reopen.clone(),
+                                                                    None,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("edit-pop-finish", idx))
+                                                        .primary()
+                                                        .xsmall()
+                                                        .icon(lucide("check"))
+                                                        .label(s.finish_edit())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.edit_sessions_popover_open =
+                                                                    false;
+                                                                this.finish_edit_session_by_id(
+                                                                    sid_finish.clone(),
+                                                                    "normal".to_string(),
+                                                                    None,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("edit-pop-abandon", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(
+                                                            lucide("trash")
+                                                                .text_color(theme.danger),
+                                                        )
+                                                        .tooltip(s.abandon_edit())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.edit_sessions_popover_open =
+                                                                    false;
+                                                                this.confirm_abandon_edit_session(
+                                                                    sid_abandon.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        },
+                                    )),
+                            )
+                            .into_any_element()
+                    }),
+            )
     }
 
     /// Codex / Raycast 风格全局命令面板 (`⌘K`)
@@ -1660,6 +2041,7 @@ impl Render for MpfmApp {
         let edit_conflict = self.edit_conflict.clone();
         let preview = self.preview.clone();
         let palette_open = self.command_palette_open;
+        let edit_popover_open = self.edit_sessions_popover_open;
         let update_modal_open = self.update_modal_open;
 
         div()
@@ -1669,10 +2051,16 @@ impl Render for MpfmApp {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .track_focus(&self.focus_handle)
+            .key_context("MpfmApp")
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, window, cx| {
-                    if this.command_palette_open || this.update_modal_open || this.preview.is_some()
+                    if this.command_palette_open
+                        || this.edit_sessions_popover_open
+                        || this.update_modal_open
+                        || this.preview.is_some()
                     {
                         this.close_top_overlay(cx);
                     } else {
@@ -1684,6 +2072,7 @@ impl Render for MpfmApp {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, window, cx| {
                     if !this.command_palette_open
+                        && !this.edit_sessions_popover_open
                         && !this.update_modal_open
                         && this.preview.is_none()
                     {
@@ -1715,6 +2104,9 @@ impl Render for MpfmApp {
             })
             .when(update_modal_open, |el| {
                 el.child(self.render_update_overlay(cx))
+            })
+            .when(edit_popover_open, |el| {
+                el.child(self.render_edit_sessions_popover(cx))
             })
             .when(palette_open, |el| {
                 el.child(self.render_command_palette_overlay(cx))

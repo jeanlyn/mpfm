@@ -1749,6 +1749,52 @@ impl MpfmApp {
         cx.notify();
     }
 
+    pub fn activate_tab_by_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cid) = self.tabs.get(index).map(|t| t.connection_id.clone()) {
+            self.activate_tab(&cid, window, cx);
+        }
+    }
+
+    pub fn jump_to_edit_session(
+        &mut self,
+        connection_id: &str,
+        remote_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_sessions_popover_open = false;
+        let parent = parent_remote_path(remote_path);
+        if self.tabs.iter().any(|t| t.connection_id == connection_id) {
+            self.activate_tab(connection_id, window, cx);
+            self.navigate_active_tab_to(parent, window, cx);
+        } else {
+            let mut tab = FileTabState::new(connection_id.to_string());
+            tab.current_path = parent.clone();
+            tab.push_history(parent.clone());
+            tab.active_sessions = self
+                .all_active_sessions
+                .iter()
+                .filter(|s| s.connection_id == connection_id)
+                .cloned()
+                .collect();
+            self.tabs.push(tab);
+            self.active_tab_id = Some(connection_id.to_string());
+            self.last_paths
+                .insert(connection_id.to_string(), parent.clone());
+            self.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+
+            self.load_tab_files(connection_id.to_string(), parent, 0, window, cx);
+            self.refresh_edit_sessions_async(Some(connection_id.to_string()), window, cx);
+        }
+    }
+
     pub fn close_tab(&mut self, connection_id: &str, cx: &mut Context<Self>) {
         if let Some(pos) = self
             .tabs
@@ -3357,7 +3403,7 @@ impl MpfmApp {
         .detach();
     }
 
-    fn confirm_abandon_edit_session(
+    pub fn confirm_abandon_edit_session(
         &mut self,
         session_id: String,
         window: &mut Window,

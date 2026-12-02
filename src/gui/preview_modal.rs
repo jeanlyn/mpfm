@@ -42,6 +42,8 @@ impl MpfmApp {
             }
         }
 
+        self.edit_sessions_popover_open = false;
+        self.command_palette_open = false;
         self.preview = Some(PreviewModalState {
             connection_id: connection_id.clone(),
             remote_path: remote_path.clone(),
@@ -51,6 +53,8 @@ impl MpfmApp {
             error: None,
             data: None,
         });
+        // 立刻将焦点切回主视图，确保 Esc 及预览快捷键即时生效（不会被后台搜索框截获）
+        self.focus_handle.focus(window, cx);
         cx.notify();
 
         let fname = file_name.clone();
@@ -87,6 +91,159 @@ impl MpfmApp {
             }
         })
         .detach();
+    }
+
+    /// 文件预览弹窗专属快捷键处理（返回 true 表示已消费）
+    pub fn handle_preview_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let has_cmd = mods.platform || mods.control;
+
+        // ⌘S / ⌘D：下载当前预览文件
+        if has_cmd && matches!(key, "s" | "d") {
+            if let Some(p) = self.preview.as_ref() {
+                let cid = p.connection_id.clone();
+                let rp = p.remote_path.clone();
+                let fname = p.file_name.clone();
+                self.trigger_download_file(cid, rp, fname, window, cx);
+                return true;
+            }
+        }
+
+        // ⌘C：复制当前文本 / 代码 / JSON / Word 预览内容
+        if has_cmd && key == "c" {
+            let text_to_copy = self
+                .preview
+                .as_ref()
+                .and_then(|p| p.data.as_ref())
+                .and_then(|data| match data {
+                    PreviewData::Text { text, .. } => Some(text.clone()),
+                    PreviewData::Json {
+                        raw,
+                        pretty,
+                        is_pretty,
+                        ..
+                    } => Some(if *is_pretty {
+                        pretty.clone()
+                    } else {
+                        raw.clone()
+                    }),
+                    PreviewData::Code { lines, .. } => Some(lines.join("\n")),
+                    PreviewData::Word { paragraphs, .. } => Some(paragraphs.join("\n\n")),
+                    _ => None,
+                });
+            if let Some(content) = text_to_copy {
+                cx.write_to_clipboard(ClipboardItem::new_string(content));
+                Self::notify_success(
+                    Strings(self.lang).pick("预览内容已复制到剪贴板", "Preview content copied"),
+                    window,
+                    cx,
+                );
+                return true;
+            }
+        }
+
+        // 无修饰键或 Cmd 缩放的预览控制快捷键
+        let Some(data) = self.preview.as_mut().and_then(|p| p.data.as_mut()) else {
+            return false;
+        };
+
+        match data {
+            PreviewData::Image {
+                original_bytes,
+                display_image,
+                width,
+                height,
+                zoom,
+                rotation_deg,
+                is_svg,
+            } => match key {
+                "+" | "=" => {
+                    *zoom = (*zoom * 1.25).min(4.0);
+                    cx.notify();
+                    true
+                }
+                "-" => {
+                    *zoom = (*zoom / 1.25).max(0.2);
+                    cx.notify();
+                    true
+                }
+                "0" => {
+                    *zoom = 1.0;
+                    cx.notify();
+                    true
+                }
+                "r" if !has_cmd && !*is_svg => {
+                    let next_rot = (*rotation_deg + 90).rem_euclid(360);
+                    if let Ok((img, w, h)) = rebuild_rotated_image(original_bytes, next_rot) {
+                        *display_image = img;
+                        *width = w;
+                        *height = h;
+                        *rotation_deg = next_rot;
+                        cx.notify();
+                    }
+                    true
+                }
+                _ => false,
+            },
+            PreviewData::Spreadsheet {
+                sheets,
+                active_sheet,
+                page,
+                page_size,
+            } => {
+                if has_cmd {
+                    return false;
+                }
+                match key {
+                    "left" => {
+                        if *page > 0 {
+                            *page -= 1;
+                            cx.notify();
+                        }
+                        true
+                    }
+                    "right" => {
+                        let total_rows =
+                            sheets.get(*active_sheet).map(|s| s.rows.len()).unwrap_or(0);
+                        let total_pages = total_rows.div_ceil(*page_size).max(1);
+                        if *page + 1 < total_pages {
+                            *page += 1;
+                            cx.notify();
+                        }
+                        true
+                    }
+                    "[" => {
+                        if *active_sheet > 0 {
+                            *active_sheet -= 1;
+                            *page = 0;
+                            cx.notify();
+                        }
+                        true
+                    }
+                    "]" => {
+                        if *active_sheet + 1 < sheets.len() {
+                            *active_sheet += 1;
+                            *page = 0;
+                            cx.notify();
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            PreviewData::Json { is_pretty, .. } if !has_cmd && key == "f" => {
+                *is_pretty = !*is_pretty;
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn render_preview_overlay(
@@ -212,32 +369,76 @@ impl MpfmApp {
                             .bg(theme.sidebar)
                             .flex()
                             .items_center()
-                            .justify_end()
+                            .justify_between()
                             .gap_2()
                             .child(
-                                Button::new("preview-download-btn")
-                                    .small()
-                                    .icon(lucide("download"))
-                                    .label(s.download())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.trigger_download_file(
-                                            dl_cid.clone(),
-                                            dl_rp.clone(),
-                                            dl_fn.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(match state.data.as_ref() {
+                                        Some(PreviewData::Image { is_svg: false, .. }) => s.pick(
+                                            "Esc 关闭 · +/- 缩放 · 0 重置 · R 旋转 · ⌘S 下载",
+                                            "Esc Close · +/- Zoom · 0 Reset · R Rotate · ⌘S Download",
+                                        ),
+                                        Some(PreviewData::Image { is_svg: true, .. }) => s.pick(
+                                            "Esc 关闭 · +/- 缩放 · 0 重置 · ⌘S 下载",
+                                            "Esc Close · +/- Zoom · 0 Reset · ⌘S Download",
+                                        ),
+                                        Some(PreviewData::Spreadsheet { .. }) => s.pick(
+                                            "Esc 关闭 · ←/→ 翻页 · [/] 切换工作表 · ⌘S 下载",
+                                            "Esc Close · ←/→ Page · [/] Switch Sheet · ⌘S Download",
+                                        ),
+                                        Some(PreviewData::Json { .. }) => s.pick(
+                                            "Esc 关闭 · F 切换格式化 · ⌘C 复制 · ⌘S 下载",
+                                            "Esc Close · F Toggle Format · ⌘C Copy · ⌘S Download",
+                                        ),
+                                        Some(
+                                            PreviewData::Text { .. }
+                                            | PreviewData::Code { .. }
+                                            | PreviewData::Word { .. },
+                                        ) => s.pick(
+                                            "Esc 关闭 · ⌘C 复制全文 · ⌘S 下载",
+                                            "Esc Close · ⌘C Copy · ⌘S Download",
+                                        ),
+                                        _ => s.pick(
+                                            "Esc 关闭 · ⌘S 下载",
+                                            "Esc Close · ⌘S Download",
+                                        ),
+                                    }),
                             )
                             .child(
-                                Button::new("preview-close-btn")
-                                    .primary()
-                                    .small()
-                                    .label(s.close())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.preview = None;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("preview-download-btn")
+                                            .small()
+                                            .icon(lucide("download"))
+                                            .label(s.download())
+                                            .tooltip(s.pick("下载文件 (⌘S)", "Download (⌘S)"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.trigger_download_file(
+                                                    dl_cid.clone(),
+                                                    dl_rp.clone(),
+                                                    dl_fn.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("preview-close-btn")
+                                            .primary()
+                                            .small()
+                                            .label(s.close())
+                                            .tooltip(s.pick("关闭预览 (Esc)", "Close Preview (Esc)"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.preview = None;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     ),
             )

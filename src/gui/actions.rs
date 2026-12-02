@@ -7,6 +7,7 @@ gpui_kit::actions!(
         CheckForUpdates,
         OpenSettings,
         ToggleCommandPalette,
+        ToggleEditSessions,
         QuitApp,
         ShowMainWindow,
         ToggleSidebar,
@@ -46,6 +47,12 @@ gpui_kit::actions!(
         ZoomWindow,
     ]
 );
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct ActivateTabByIndex {
+    pub index: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
 #[action(namespace = mpfm, no_json)]

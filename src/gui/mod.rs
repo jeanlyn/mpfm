@@ -180,14 +180,19 @@ fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+        KeyBinding::new("cmd-p", ToggleCommandPalette, None),
+        KeyBinding::new("cmd-shift-e", ToggleEditSessions, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-n", NewConnection, None),
         KeyBinding::new("cmd-r", ReloadConnections, Some("Sidebar")),
         KeyBinding::new("cmd-r", RefreshFiles, None),
+        KeyBinding::new("f5", RefreshFiles, None),
         KeyBinding::new("cmd-u", UploadSingleFile, None),
         KeyBinding::new("cmd-shift-n", CreateDirectory, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new("cmd-shift-c", CopyCurrentPath, None),
         KeyBinding::new("cmd-w", CloseActiveTab, None),
+        KeyBinding::new("cmd-shift-w", CloseAllTabs, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-[", NavigateBack, None),
         KeyBinding::new("alt-left", NavigateBack, None),
@@ -200,6 +205,15 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("cmd-1", ActivateTabByIndex { index: 0 }, None),
+        KeyBinding::new("cmd-2", ActivateTabByIndex { index: 1 }, None),
+        KeyBinding::new("cmd-3", ActivateTabByIndex { index: 2 }, None),
+        KeyBinding::new("cmd-4", ActivateTabByIndex { index: 3 }, None),
+        KeyBinding::new("cmd-5", ActivateTabByIndex { index: 4 }, None),
+        KeyBinding::new("cmd-6", ActivateTabByIndex { index: 5 }, None),
+        KeyBinding::new("cmd-7", ActivateTabByIndex { index: 6 }, None),
+        KeyBinding::new("cmd-8", ActivateTabByIndex { index: 7 }, None),
+        KeyBinding::new("cmd-9", ActivateTabByIndex { index: 8 }, None),
         KeyBinding::new("escape", CloseOverlay, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
     ]);
@@ -333,6 +347,19 @@ fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &ToggleCommandPalette, cx| {
         dispatch_to_app(cx, true, |app, window, cx| {
             app.toggle_command_palette(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleEditSessions, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.toggle_edit_sessions_popover(window, cx);
+        });
+    });
+
+    cx.on_action(|action: &ActivateTabByIndex, cx| {
+        let index = action.index;
+        dispatch_to_app(cx, false, move |app, window, cx| {
+            app.activate_tab_by_index(index, window, cx);
         });
     });
 
