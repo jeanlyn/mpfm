@@ -194,9 +194,8 @@ pnpm run release -- --dry-run 0.2.4
 ```
 
 What happens after pushing `v*` tags:
-- `release.yml` builds macOS, Linux, and default Windows desktop bundles
-- `release.yml` also attaches the `main_cli` archives to the same draft release
-- `release.yml` also publishes the fixed WebView2 Windows packages in the same draft release
+- `release.yml` builds macOS (`.dmg`), Linux (`.tar.gz`), and Windows (NSIS installer `-setup.exe` + portable `.zip`) desktop packages
+- `release.yml` also attaches the `main_cli` archives and `SHA256SUMS.txt` to the same draft release
 
 ## 🐛 Troubleshooting
 

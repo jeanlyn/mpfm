@@ -13,6 +13,8 @@ release_script="$repo_root/scripts/release.sh"
 common_script="$repo_root/scripts/common.sh"
 package_script="$repo_root/scripts/package-desktop.sh"
 package_ps1="$repo_root/scripts/package-desktop.ps1"
+windows_nsi="$repo_root/scripts/windows-installer.nsi"
+build_rs="$repo_root/build.rs"
 
 assert_contains() {
   local file="$1"
@@ -75,6 +77,10 @@ desktop_upload = desktop_job.fetch("steps").find { |step| step["name"] == "Uploa
 expected_desktop_path = 'dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.${{ matrix.artifact_ext }}'
 abort "Desktop upload path is not canonical" unless desktop_upload&.dig("with", "path") == expected_desktop_path
 
+win_installer_upload = desktop_job.fetch("steps").find { |step| step["name"] == "Upload Windows desktop installer" }
+expected_win_installer_path = 'dist/mpfm-v${{ needs.check-version.outputs.version }}-desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}-setup.exe'
+abort "Windows installer upload step is missing or not canonical" unless win_installer_upload&.fetch("if", nil) == "runner.os == 'Windows'" && win_installer_upload.dig("with", "path") == expected_win_installer_path
+
 cli_job = jobs.fetch("build-cli")
 cli_rows = cli_job.fetch("strategy").fetch("matrix").fetch("include")
 cli_actual = cli_rows.map do |row|
@@ -119,6 +125,12 @@ assert_not_contains "$common_script" "pnpm"
 assert_contains "$common_script" "ensure_cargo"
 
 assert_contains "$package_ps1" 'mpfm-v$cleanVersion-desktop-windows-$Arch'
+assert_contains "$package_ps1" 'windows-installer.nsi'
+assert_contains "$package_ps1" '-setup.exe'
+assert_contains "$windows_nsi" 'MUI_ICON'
+assert_contains "$windows_nsi" '$DESKTOP\${APP_NAME}.lnk'
+assert_contains "$windows_nsi" '$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk'
+assert_contains "$build_rs" 'set_icon_with_id("icons/icon.ico", "1")'
 
 assert_contains "$workflow_readme" "macOS Apple Silicon \`dmg\`"
 assert_contains "$workflow_readme" "macOS Intel \`dmg\`"

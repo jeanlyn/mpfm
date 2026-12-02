@@ -217,6 +217,35 @@ pub fn select_desktop_asset(
         .cloned()
 }
 
+pub fn select_windows_installer_asset(
+    assets: &[ReleaseAssetInfo],
+    version: &str,
+    arch: &str,
+) -> Option<ReleaseAssetInfo> {
+    let clean_ver = version.trim_start_matches(['v', 'V']);
+    let exact = format!("mpfm-v{clean_ver}-desktop-windows-{arch}-setup.exe");
+    if let Some(found) = assets.iter().find(|a| a.name == exact) {
+        return Some(found.clone());
+    }
+
+    let token = format!("desktop-windows-{arch}");
+    assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.contains(&token) && lower.ends_with(".exe")
+        })
+        .cloned()
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_nsis_install() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("uninstall.exe").is_file()))
+        .unwrap_or(false)
+}
+
 pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
@@ -331,7 +360,21 @@ pub async fn check_for_updates() -> Result<UpdateCheckOutcome, String> {
         .collect();
 
     let (os, arch, ext) = current_platform_target();
-    let matched_asset = select_desktop_asset(&assets, &latest_version, os, arch, ext);
+    let matched_asset = {
+        #[cfg(target_os = "windows")]
+        {
+            if is_windows_nsis_install() {
+                select_windows_installer_asset(&assets, &latest_version, arch)
+                    .or_else(|| select_desktop_asset(&assets, &latest_version, os, arch, ext))
+            } else {
+                select_desktop_asset(&assets, &latest_version, os, arch, ext)
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            select_desktop_asset(&assets, &latest_version, os, arch, ext)
+        }
+    };
     let checksums_url = assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
@@ -516,7 +559,17 @@ pub fn install_downloaded_update(downloaded: &DownloadedUpdate) -> Result<Instal
 
     #[cfg(target_os = "windows")]
     {
-        install_windows_zip(&downloaded.file_path)
+        if downloaded
+            .file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+        {
+            install_windows_setup_exe(&downloaded.file_path)
+        } else {
+            install_windows_zip(&downloaded.file_path)
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -791,6 +844,73 @@ fn find_binary_recursively(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
+fn install_windows_setup_exe(setup_path: &Path) -> Result<InstallOutcome, String> {
+    use std::process::Command;
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "无法定位当前可执行文件目录".to_string())?;
+
+    // 如果当前安装目录无写入权限（例如安装到了 Program Files），直接启动安装向导由系统提权完成升级
+    if !dir_is_writable(exe_dir) {
+        Command::new(setup_path)
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败: {}", e))?;
+        return Ok(InstallOutcome::OpenedInstaller {
+            path: setup_path.to_path_buf(),
+            reason: "已启动 Windows 安装向导，请按提示完成更新。".to_string(),
+        });
+    }
+
+    let updates_dir = updates_cache_dir()?;
+    let pid = std::process::id();
+    let script_path = updates_dir.join(format!("apply-setup-{}.ps1", pid));
+    let script = r#"param([int]$OldPid, [string]$SetupExe, [string]$Target, [string]$Self)
+for ($i = 0; $i -lt 150; $i++) {
+    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 200
+}
+try {
+    Start-Process -FilePath $SetupExe -ArgumentList '/S' -Wait
+} finally {
+    if (Test-Path $Target) {
+        Start-Process -FilePath $Target
+    }
+    Remove-Item -Force $Self -ErrorAction SilentlyContinue
+}
+"#;
+
+    fs::write(&script_path, script).map_err(|e| format!("写入更新脚本失败: {}", e))?;
+
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .args([
+            "-OldPid",
+            &pid.to_string(),
+            "-SetupExe",
+            &setup_path.to_string_lossy(),
+            "-Target",
+            &current_exe.to_string_lossy(),
+            "-Self",
+            &script_path.to_string_lossy(),
+        ])
+        .spawn()
+        .map_err(|e| format!("启动静默更新进程失败: {}", e))?;
+
+    Ok(InstallOutcome::Restarting)
+}
+
+#[cfg(target_os = "windows")]
 fn install_windows_zip(zip_path: &Path) -> Result<InstallOutcome, String> {
     use std::process::Command;
 
@@ -927,6 +1047,11 @@ mod tests {
                 download_url: "https://example.com/win.zip".to_string(),
                 size: 100,
             },
+            ReleaseAssetInfo {
+                name: "mpfm-v0.4.1-desktop-windows-x86_64-setup.exe".to_string(),
+                download_url: "https://example.com/win-setup.exe".to_string(),
+                size: 100,
+            },
         ];
 
         assert_eq!(
@@ -946,6 +1071,12 @@ mod tests {
                 .map(|a| a.name)
                 .as_deref(),
             Some("mpfm-v0.4.1-desktop-windows-x86_64.zip")
+        );
+        assert_eq!(
+            select_windows_installer_asset(&assets, "0.4.1", "x86_64")
+                .map(|a| a.name)
+                .as_deref(),
+            Some("mpfm-v0.4.1-desktop-windows-x86_64-setup.exe")
         );
     }
 

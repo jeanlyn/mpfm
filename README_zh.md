@@ -181,9 +181,8 @@ pnpm run release -- --dry-run 0.2.4
 ```
 
 推送 `v*` tag 后会发生：
-- `release.yml` 自动构建 macOS、Linux 和默认 Windows 桌面安装包
-- `release.yml` 会把 `main_cli` 的压缩包附加到同一个 draft release
-- `release.yml` 也会把 fixed WebView2 的 Windows 特别版一起发布到同一个 draft release
+- `release.yml` 自动构建 macOS（`.dmg`）、Linux（`.tar.gz`）和 Windows（NSIS 安装程序 `-setup.exe` + 便携版 `.zip`）桌面安装包
+- `release.yml` 同时会把 `main_cli` 压缩包与 `SHA256SUMS.txt` 附加到同一个 draft release
 
 ## 🐛 故障排除
 

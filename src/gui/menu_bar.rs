@@ -492,6 +492,20 @@ fn build_tray_icon() -> gpui_tray::Result<TrayIcon> {
         }
     }
 
+    // Windows / Linux 系统托盘使用内嵌应用图标（32x32 RGBA）
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(decoded) = image::load_from_memory(super::APP_ICON_PNG) {
+            let resized = decoded
+                .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
+            let (width, height) = resized.dimensions();
+            if let Ok(icon) = TrayIcon::from_rgba(resized.into_raw(), width, height).build() {
+                return Ok(icon);
+            }
+        }
+    }
+
     // 兜底：32x32 模板图标
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];

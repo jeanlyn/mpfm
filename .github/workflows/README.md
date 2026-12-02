@@ -42,7 +42,7 @@
    - macOS Apple Silicon `dmg`（内含 `mpfm.app` 与 `/Applications` 快捷链接，带 ad-hoc 签名）
    - macOS Intel `dmg`
    - Linux x86_64 `tar.gz`（含可执行文件、`mpfm.desktop` 与 `icon.png`）
-   - Windows x86_64 `zip`（原生 GPU 渲染便携包，开箱即用）
+   - Windows x86_64 `setup.exe`（NSIS 安装程序，内置应用图标、开始菜单/桌面快捷方式与系统卸载项）与 `zip`（便携包）
 4. `build-cli`：并行构建 6 个目标平台的 `main_cli` 压缩包：
    - `x86_64-unknown-linux-musl`
    - `aarch64-unknown-linux-musl`
@@ -58,6 +58,7 @@
 - `mpfm-v0.4.0-desktop-macos-aarch64.dmg`
 - `mpfm-v0.4.0-desktop-macos-x86_64.dmg`
 - `mpfm-v0.4.0-desktop-linux-x86_64.tar.gz`
+- `mpfm-v0.4.0-desktop-windows-x86_64-setup.exe`
 - `mpfm-v0.4.0-desktop-windows-x86_64.zip`
 - `mpfm-v0.4.0-cli-windows-x86_64.zip`
 - `SHA256SUMS.txt`
