@@ -4578,6 +4578,7 @@ dependencies = [
  "gpui-kit",
  "gpui-tray",
  "hmac",
+ "http",
  "image",
  "log",
  "objc2 0.6.5",
