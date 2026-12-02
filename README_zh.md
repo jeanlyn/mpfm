@@ -4,6 +4,8 @@
 
 基于 [Apache OpenDAL™](https://opendal.apache.org/) 的跨平台多协议文件管理器，提供命令行界面和图形界面两种使用方式。
 
+![MPFM 桌面端界面](image/mpfm_main_zh.png)
+
 ## 📋 功能特点
 
 - 🌐 **多协议支持**：支持本地文件系统 (FS)、S3 兼容存储（AWS S3 / MinIO / R2 / OSS 等）、FTP / FTPS

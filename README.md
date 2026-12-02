@@ -4,6 +4,8 @@
 
 A cross-platform multi-protocol file manager based on [Apache OpenDAL™](https://opendal.apache.org/), providing both command-line interface and graphical interface.
 
+![MPFM Desktop UI](image/mpfm_main.png)
+
 ## 📋 Features
 
 - 🌐 **Multi-Protocol Support**: Local filesystem (FS), S3-compatible storage (AWS S3 / MinIO / R2 / OSS), and FTP / FTPS
