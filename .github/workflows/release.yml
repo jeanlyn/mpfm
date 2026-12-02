@@ -170,17 +170,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
           if [ "${{ matrix.asset_os }}" = "linux" ]; then
-            EXTRA_ARGS+=(--formats "tar.gz,deb,rpm")
+            bash ./scripts/package-desktop.sh \
+              --os "${{ matrix.asset_os }}" \
+              --arch "${{ matrix.asset_arch }}" \
+              --version "${{ needs.check-version.outputs.version }}" \
+              --binary "target/${{ matrix.rust_target }}/release/multi-protocol-file-manager" \
+              --out-dir dist \
+              --formats "tar.gz,deb,rpm"
+          else
+            bash ./scripts/package-desktop.sh \
+              --os "${{ matrix.asset_os }}" \
+              --arch "${{ matrix.asset_arch }}" \
+              --version "${{ needs.check-version.outputs.version }}" \
+              --binary "target/${{ matrix.rust_target }}/release/multi-protocol-file-manager" \
+              --out-dir dist
           fi
-          bash ./scripts/package-desktop.sh \
-            --os "${{ matrix.asset_os }}" \
-            --arch "${{ matrix.asset_arch }}" \
-            --version "${{ needs.check-version.outputs.version }}" \
-            --binary "target/${{ matrix.rust_target }}/release/multi-protocol-file-manager" \
-            --out-dir dist \
-            "${EXTRA_ARGS[@]}"
 
       - name: Package desktop artifact (Windows)
         if: runner.os == 'Windows'
