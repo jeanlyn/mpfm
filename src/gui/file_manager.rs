@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -740,7 +740,7 @@ impl MpfmApp {
                     .child(div().flex_1().min_w(px(180.0)).child(s.name()))
                     .child(div().w(px(100.0)).text_right().pr_3().child(s.size()))
                     .child(div().w(px(140.0)).child(s.modified()))
-                    .child(div().w(px(160.0)).text_right().child(s.actions())),
+                    .child(div().w(px(184.0)).text_right().child(s.actions())),
             )
             // 6. 文件列表内容区
             .child(self.render_file_rows(&tab, cx))
@@ -1133,51 +1133,11 @@ impl MpfmApp {
                                 window,
                                 cx,
                                 move |sub, _, _| {
-                                    let mut sub = sub
-                                        .item(
-                                            PopupMenuItem::new(st.copy_cli_bash())
-                                                .icon(lucide("terminal"))
-                                                .on_click({
-                                                    let ent = ent_b.clone();
-                                                    let cid = cid_b.clone();
-                                                    let fp = fp_b.clone();
-                                                    move |_, window, cx| {
-                                                        ent.update(cx, |app, cx| {
-                                                            app.copy_cli_download_command(
-                                                                cid.clone(),
-                                                                fp.clone(),
-                                                                "bash",
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(st.copy_cli_powershell())
-                                                .icon(lucide("terminal"))
-                                                .on_click({
-                                                    let ent = ent_p.clone();
-                                                    let cid = cid_p.clone();
-                                                    let fp = fp_p.clone();
-                                                    move |_, window, cx| {
-                                                        ent.update(cx, |app, cx| {
-                                                            app.copy_cli_download_command(
-                                                                cid.clone(),
-                                                                fp.clone(),
-                                                                "powershell",
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                        );
+                                    let mut sub = sub;
                                     if allow_curl {
                                         sub = sub.item(
                                             PopupMenuItem::new(st.copy_curl())
-                                                .icon(lucide("terminal"))
+                                                .icon(lucide("copy"))
                                                 .on_click({
                                                     let ent = ent_c.clone();
                                                     let cid = cid_c.clone();
@@ -1195,7 +1155,46 @@ impl MpfmApp {
                                                 }),
                                         );
                                     }
-                                    sub
+                                    sub.item(
+                                        PopupMenuItem::new(st.copy_cli_bash())
+                                            .icon(lucide("terminal"))
+                                            .on_click({
+                                                let ent = ent_b.clone();
+                                                let cid = cid_b.clone();
+                                                let fp = fp_b.clone();
+                                                move |_, window, cx| {
+                                                    ent.update(cx, |app, cx| {
+                                                        app.copy_cli_download_command(
+                                                            cid.clone(),
+                                                            fp.clone(),
+                                                            "bash",
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(st.copy_cli_powershell())
+                                            .icon(lucide("terminal"))
+                                            .on_click({
+                                                let ent = ent_p.clone();
+                                                let cid = cid_p.clone();
+                                                let fp = fp_p.clone();
+                                                move |_, window, cx| {
+                                                    ent.update(cx, |app, cx| {
+                                                        app.copy_cli_download_command(
+                                                            cid.clone(),
+                                                            fp.clone(),
+                                                            "powershell",
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    )
                                 },
                             );
                         }
@@ -1425,7 +1424,7 @@ impl MpfmApp {
                     )
                     .child(
                         div()
-                            .w(px(160.0))
+                            .w(px(184.0))
                             .flex()
                             .items_center()
                             .justify_end()
@@ -1495,6 +1494,21 @@ impl MpfmApp {
                                 let cid = conn_id.clone();
                                 let fp = file_path.clone();
                                 let fname = file_name.clone();
+                                let ent_cmd = entity.clone();
+                                let cid_cmd = conn_id.clone();
+                                let fp_cmd = file_path.clone();
+                                let allow_curl = conn_protocol != "fs";
+                                let cmd_tooltip = if allow_curl {
+                                    s.pick(
+                                        "复制下载命令 (curl / Bash / PowerShell)",
+                                        "Copy Download Command (curl / Bash / PowerShell)",
+                                    )
+                                } else {
+                                    s.pick(
+                                        "复制下载命令 (Bash / PowerShell)",
+                                        "Copy Download Command (Bash / PowerShell)",
+                                    )
+                                };
                                 el.child(
                                     Button::new(("row-dl", idx))
                                         .ghost()
@@ -1510,6 +1524,75 @@ impl MpfmApp {
                                                 cx,
                                             );
                                         })),
+                                )
+                                .child(
+                                    Button::new(("row-copy-cmd", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("terminal"))
+                                        .tooltip(cmd_tooltip)
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::TopRight,
+                                            move |menu, _, _| {
+                                                let st = Strings(lang);
+                                                let mut menu = menu;
+                                                if allow_curl {
+                                                    let ent = ent_cmd.clone();
+                                                    let cid_c = cid_cmd.clone();
+                                                    let fp_c = fp_cmd.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(st.copy_curl())
+                                                            .icon(lucide("copy"))
+                                                            .on_click(move |_, window, cx| {
+                                                                ent.update(cx, |app, cx| {
+                                                                    app.copy_curl_download_command(
+                                                                        cid_c.clone(),
+                                                                        fp_c.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                let ent_b = ent_cmd.clone();
+                                                let cid_b = cid_cmd.clone();
+                                                let fp_b = fp_cmd.clone();
+                                                let ent_p = ent_cmd.clone();
+                                                let cid_p = cid_cmd.clone();
+                                                let fp_p = fp_cmd.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(st.copy_cli_bash())
+                                                        .icon(lucide("terminal"))
+                                                        .on_click(move |_, window, cx| {
+                                                            ent_b.update(cx, |app, cx| {
+                                                                app.copy_cli_download_command(
+                                                                    cid_b.clone(),
+                                                                    fp_b.clone(),
+                                                                    "bash",
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(st.copy_cli_powershell())
+                                                        .icon(lucide("terminal"))
+                                                        .on_click(move |_, window, cx| {
+                                                            ent_p.update(cx, |app, cx| {
+                                                                app.copy_cli_download_command(
+                                                                    cid_p.clone(),
+                                                                    fp_p.clone(),
+                                                                    "powershell",
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                            },
+                                        ),
                                 )
                             })
                             .child(
