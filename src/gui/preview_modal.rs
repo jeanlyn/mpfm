@@ -94,18 +94,18 @@ impl MpfmApp {
     }
 
     /// 文件预览弹窗专属快捷键处理（返回 true 表示已消费）
-    pub fn handle_preview_key_down(
+    pub fn handle_preview_keystroke(
         &mut self,
-        event: &KeyDownEvent,
+        keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let key = event.keystroke.key.as_str();
-        let mods = &event.keystroke.modifiers;
+        let key = keystroke.key.as_str();
+        let mods = &keystroke.modifiers;
         let has_cmd = mods.platform || mods.control;
 
         // ⌘S / ⌘D：下载当前预览文件
-        if has_cmd && matches!(key, "s" | "d") {
+        if has_cmd && !mods.alt && matches!(key, "s" | "d") {
             if let Some(p) = self.preview.as_ref() {
                 let cid = p.connection_id.clone();
                 let rp = p.remote_path.clone();
@@ -116,7 +116,7 @@ impl MpfmApp {
         }
 
         // ⌘C：复制当前文本 / 代码 / JSON / Word 预览内容
-        if has_cmd && key == "c" {
+        if has_cmd && !mods.alt && key == "c" {
             let text_to_copy = self
                 .preview
                 .as_ref()
@@ -149,6 +149,9 @@ impl MpfmApp {
         }
 
         // 无修饰键或 Cmd 缩放的预览控制快捷键
+        if mods.alt {
+            return false;
+        }
         let Some(data) = self.preview.as_mut().and_then(|p| p.data.as_mut()) else {
             return false;
         };

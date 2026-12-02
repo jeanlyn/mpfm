@@ -184,8 +184,8 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-e", ToggleEditSessions, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-n", NewConnection, None),
-        KeyBinding::new("cmd-r", ReloadConnections, Some("Sidebar")),
         KeyBinding::new("cmd-r", RefreshFiles, None),
+        KeyBinding::new("cmd-r", ReloadConnections, Some("Sidebar")),
         KeyBinding::new("f5", RefreshFiles, None),
         KeyBinding::new("cmd-u", UploadSingleFile, None),
         KeyBinding::new("cmd-shift-n", CreateDirectory, None),
@@ -214,7 +214,6 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-7", ActivateTabByIndex { index: 6 }, None),
         KeyBinding::new("cmd-8", ActivateTabByIndex { index: 7 }, None),
         KeyBinding::new("cmd-9", ActivateTabByIndex { index: 8 }, None),
-        KeyBinding::new("escape", CloseOverlay, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
     ]);
 }
@@ -295,19 +294,24 @@ pub fn open_or_show_main_window(
 fn dispatch_to_app(
     cx: &mut App,
     show_window: bool,
-    f: impl FnOnce(&mut MpfmApp, &mut Window, &mut Context<MpfmApp>),
+    f: impl FnOnce(&mut MpfmApp, &mut Window, &mut Context<MpfmApp>) + 'static,
 ) {
-    if show_window {
-        let _ = open_or_show_main_window(cx, None);
-    }
-    let Some((handle, entity)) = cx
-        .try_global::<MainWindowState>()
-        .and_then(|state| state.window.zip(state.app_entity.clone()))
-    else {
-        return;
-    };
-    let _ = cx.update_window(handle, |_, window, cx| {
-        entity.update(cx, |app, cx| f(app, window, cx));
+    // GPUI 在派发窗口内快捷键 / 菜单 Action 时，当前窗口已通过 `Option::take()` 从 `cx.windows`
+    // 借出；若在 `cx.on_action` 中同步调用 `cx.update_window` 会必然返回 `window not found`。
+    // 必须通过 `cx.defer` 延迟到当前 `App::update` 周期结束、窗口归还 `cx.windows` 后再执行。
+    cx.defer(move |cx| {
+        if show_window {
+            let _ = open_or_show_main_window(cx, None);
+        }
+        let Some((handle, entity)) = cx
+            .try_global::<MainWindowState>()
+            .and_then(|state| state.window.zip(state.app_entity.clone()))
+        else {
+            return;
+        };
+        let _ = cx.update_window(handle, |_, window, cx| {
+            entity.update(cx, |app, cx| f(app, window, cx));
+        });
     });
 }
 
@@ -323,7 +327,9 @@ fn register_global_actions(cx: &mut App) {
     });
 
     cx.on_action(|_: &ShowMainWindow, cx| {
-        let _ = open_or_show_main_window(cx, None);
+        cx.defer(|cx| {
+            let _ = open_or_show_main_window(cx, None);
+        });
     });
 
     cx.on_action(|_: &AboutApp, cx| {
@@ -377,7 +383,7 @@ fn register_global_actions(cx: &mut App) {
         cx.update_global::<MainWindowState, _>(|state, _| {
             state.close_to_menu_bar = new_val;
         });
-        dispatch_to_app(cx, false, |app, _window, cx| {
+        dispatch_to_app(cx, false, move |app, _window, cx| {
             app.set_close_to_menu_bar(new_val, cx);
         });
         cx.update_global::<MenuBarSnapshot, _>(|snap, _| {
@@ -412,21 +418,21 @@ fn register_global_actions(cx: &mut App) {
 
     cx.on_action(|action: &OpenConnectionAction, cx| {
         let conn_id = action.connection_id.clone();
-        dispatch_to_app(cx, true, |app, window, cx| {
+        dispatch_to_app(cx, true, move |app, window, cx| {
             app.select_or_open_connection(&conn_id, window, cx);
         });
     });
 
     cx.on_action(|action: &FinishEditSessionAction, cx| {
         let session_id = action.session_id.clone();
-        dispatch_to_app(cx, true, |app, window, cx| {
+        dispatch_to_app(cx, true, move |app, window, cx| {
             app.finish_edit_session_by_id(session_id, "normal".to_string(), None, window, cx);
         });
     });
 
     cx.on_action(|action: &ReopenEditSessionAction, cx| {
         let session_id = action.session_id.clone();
-        dispatch_to_app(cx, false, |app, window, cx| {
+        dispatch_to_app(cx, false, move |app, window, cx| {
             app.reopen_edit_session_by_id(session_id, None, window, cx);
         });
     });
@@ -595,18 +601,22 @@ fn register_global_actions(cx: &mut App) {
     });
 
     cx.on_action(|_: &MinimizeWindow, cx| {
-        if let Some(handle) = cx.try_global::<MainWindowState>().and_then(|s| s.window) {
-            let _ = cx.update_window(handle, |_, window, _| {
-                window.minimize_window();
-            });
-        }
+        cx.defer(|cx| {
+            if let Some(handle) = cx.try_global::<MainWindowState>().and_then(|s| s.window) {
+                let _ = cx.update_window(handle, |_, window, _| {
+                    window.minimize_window();
+                });
+            }
+        });
     });
 
     cx.on_action(|_: &ZoomWindow, cx| {
-        if let Some(handle) = cx.try_global::<MainWindowState>().and_then(|s| s.window) {
-            let _ = cx.update_window(handle, |_, window, _| {
-                window.zoom_window();
-            });
-        }
+        cx.defer(|cx| {
+            if let Some(handle) = cx.try_global::<MainWindowState>().and_then(|s| s.window) {
+                let _ = cx.update_window(handle, |_, window, _| {
+                    window.zoom_window();
+                });
+            }
+        });
     });
 }

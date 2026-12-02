@@ -162,6 +162,57 @@ impl MpfmApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        // 窗口级按键拦截：在 GPUI 焦点路径与 KeyBinding 之前运行，确保 Esc 关闭自定义浮层/预览
+        // 以及预览弹窗快捷键在任何焦点状态（包括焦点丢失、点击按钮、滚动容器内）下都 100% 生效。
+        let weak_self = cx.entity().downgrade();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(entity) = weak_self.upgrade() else {
+                return;
+            };
+            let is_main_window = cx
+                .try_global::<MainWindowState>()
+                .and_then(|s| s.window)
+                .map(|h| h == window.window_handle())
+                .unwrap_or(true);
+            if !is_main_window {
+                return;
+            }
+            // 若当前有 gpui-component 原生 Dialog（设置/关于/新增连接/删除确认等），
+            // 交给 Dialog 及其内部的 Select / PopupMenu / Input 优先处理。
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            let handled = entity.update(cx, |app, cx| {
+                app.handle_intercepted_keystroke(&event.keystroke, window, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        }));
+
+        // 兜底监听：若 gpui-component Dialog 打开时焦点意外移出（例如点击了标题栏），
+        // 导致 Esc 未被 Dialog 自身消费，则由观察器直接关闭顶层 Dialog。
+        subscriptions.push(cx.observe_keystrokes(|_this, event, window, cx| {
+            let is_main_window = cx
+                .try_global::<MainWindowState>()
+                .and_then(|s| s.window)
+                .map(|h| h == window.window_handle())
+                .unwrap_or(true);
+            if !is_main_window {
+                return;
+            }
+            let mods = &event.keystroke.modifiers;
+            let no_mods =
+                !mods.platform && !mods.control && !mods.alt && !mods.shift && !mods.function;
+            if event.action.is_none()
+                && no_mods
+                && event.keystroke.key.eq_ignore_ascii_case("escape")
+                && window.has_active_dialog(cx)
+            {
+                window.close_dialog(cx);
+            }
+        }));
+
         let mut app = Self {
             settings,
             lang,
@@ -260,27 +311,26 @@ impl MpfmApp {
         }
     }
 
-    fn handle_capture_key_down(
+    fn handle_intercepted_keystroke(
         &mut self,
-        event: &KeyDownEvent,
+        keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if event.keystroke.key == "escape" && self.has_any_overlay_open() {
+    ) -> bool {
+        let mods = &keystroke.modifiers;
+        let no_mods = !mods.platform && !mods.control && !mods.alt && !mods.shift && !mods.function;
+
+        if no_mods && keystroke.key.eq_ignore_ascii_case("escape") && self.has_any_overlay_open() {
             self.close_top_overlay(cx);
             self.focus_handle.focus(window, cx);
-            cx.stop_propagation();
-            return;
+            return true;
         }
 
-        if self.preview.is_some()
+        self.preview.is_some()
             && !self.command_palette_open
             && !self.edit_sessions_popover_open
             && !self.update_modal_open
-            && self.handle_preview_key_down(event, window, cx)
-        {
-            cx.stop_propagation();
-        }
+            && self.handle_preview_keystroke(keystroke, window, cx)
     }
 
     fn load_initial_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2053,7 +2103,6 @@ impl Render for MpfmApp {
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .key_context("MpfmApp")
-            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, window, cx| {
