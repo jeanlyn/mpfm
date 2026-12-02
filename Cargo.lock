@@ -4563,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "multi-protocol-file-manager"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
