@@ -183,7 +183,7 @@ impl MpfmApp {
                 return;
             }
             let handled = entity.update(cx, |app, cx| {
-                app.handle_intercepted_keystroke(&event.keystroke, window, cx)
+                app.handle_intercepted_keystroke(&event.keystroke, &event.context_stack, window, cx)
             });
             if handled {
                 cx.stop_propagation();
@@ -314,6 +314,7 @@ impl MpfmApp {
     fn handle_intercepted_keystroke(
         &mut self,
         keystroke: &Keystroke,
+        context_stack: &[KeyContext],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -326,11 +327,41 @@ impl MpfmApp {
             return true;
         }
 
-        self.preview.is_some()
+        if self.preview.is_some()
             && !self.command_palette_open
             && !self.edit_sessions_popover_open
             && !self.update_modal_open
             && self.handle_preview_keystroke(keystroke, window, cx)
+        {
+            return true;
+        }
+
+        // 浏览器风格 Backspace（后退）/ Shift+Backspace（前进）：
+        // 仅在无浮层、且当前焦点不在输入框或下拉菜单内时触发，绝不影响输入删字。
+        if !self.has_any_overlay_open() && keystroke.key.eq_ignore_ascii_case("backspace") {
+            let in_interactive_control = context_stack.iter().any(|ctx| {
+                ctx.contains("Input")
+                    || ctx.contains("Dialog")
+                    || ctx.contains("PopupMenu")
+                    || ctx.contains("Select")
+                    || ctx.contains("Combobox")
+            });
+            if !in_interactive_control
+                && !mods.platform
+                && !mods.control
+                && !mods.alt
+                && !mods.function
+            {
+                if mods.shift {
+                    self.navigate_active_tab_forward(window, cx);
+                } else {
+                    self.navigate_active_tab_back(window, cx);
+                }
+                return true;
+            }
+        }
+
+        false
     }
 
     fn load_initial_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2103,32 +2134,30 @@ impl Render for MpfmApp {
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .key_context("MpfmApp")
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|this, _, window, cx| {
-                    if this.command_palette_open
-                        || this.edit_sessions_popover_open
-                        || this.update_modal_open
-                        || this.preview.is_some()
-                    {
-                        this.close_top_overlay(cx);
-                    } else {
-                        this.navigate_active_tab_back(window, cx);
+            // 在捕获阶段监听鼠标侧键（Windows XButton1/XButton2、macOS 侧键及鼠标轻扫、Linux 侧键），
+            // 确保鼠标指针悬停在文件行、滚动区、按钮或预览弹窗任意位置时都能像浏览器一样前进/后退。
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                match event.button {
+                    MouseButton::Navigate(NavigationDirection::Back) => {
+                        if window.has_active_dialog(cx) {
+                            window.close_dialog(cx);
+                        } else if this.has_any_overlay_open() {
+                            this.close_top_overlay(cx);
+                            this.focus_handle.focus(window, cx);
+                        } else {
+                            this.navigate_active_tab_back(window, cx);
+                        }
+                        cx.stop_propagation();
                     }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|this, _, window, cx| {
-                    if !this.command_palette_open
-                        && !this.edit_sessions_popover_open
-                        && !this.update_modal_open
-                        && this.preview.is_none()
-                    {
-                        this.navigate_active_tab_forward(window, cx);
+                    MouseButton::Navigate(NavigationDirection::Forward) => {
+                        if !window.has_active_dialog(cx) && !this.has_any_overlay_open() {
+                            this.navigate_active_tab_forward(window, cx);
+                        }
+                        cx.stop_propagation();
                     }
-                }),
-            )
+                    _ => {}
+                }
+            }))
             .child(self.render_title_bar(window, cx))
             .child(
                 div()

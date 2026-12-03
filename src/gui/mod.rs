@@ -177,7 +177,9 @@ pub fn run_desktop_app() {
 }
 
 fn register_keybindings(cx: &mut App) {
-    cx.bind_keys([
+    // 跨平台主修饰键：macOS 使用 Cmd，Windows / Linux 使用 Ctrl
+    #[cfg(target_os = "macos")]
+    let mut bindings = vec![
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-k", ToggleCommandPalette, None),
         KeyBinding::new("cmd-p", ToggleCommandPalette, None),
@@ -186,7 +188,6 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-n", NewConnection, None),
         KeyBinding::new("cmd-r", RefreshFiles, None),
         KeyBinding::new("cmd-r", ReloadConnections, Some("Sidebar")),
-        KeyBinding::new("f5", RefreshFiles, None),
         KeyBinding::new("cmd-u", UploadSingleFile, None),
         KeyBinding::new("cmd-shift-n", CreateDirectory, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
@@ -195,16 +196,14 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-w", CloseAllTabs, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-[", NavigateBack, None),
-        KeyBinding::new("alt-left", NavigateBack, None),
+        KeyBinding::new("cmd-left", NavigateBack, Some("!Input")),
         KeyBinding::new("cmd-]", NavigateForward, None),
-        KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("cmd-right", NavigateForward, Some("!Input")),
         KeyBinding::new("cmd-up", NavigateUp, None),
         KeyBinding::new("cmd-shift-h", NavigateRoot, None),
         KeyBinding::new("cmd-l", EditPath, None),
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("cmd-1", ActivateTabByIndex { index: 0 }, None),
         KeyBinding::new("cmd-2", ActivateTabByIndex { index: 1 }, None),
         KeyBinding::new("cmd-3", ActivateTabByIndex { index: 2 }, None),
@@ -215,7 +214,56 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-8", ActivateTabByIndex { index: 7 }, None),
         KeyBinding::new("cmd-9", ActivateTabByIndex { index: 8 }, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
+    ];
+
+    #[cfg(not(target_os = "macos"))]
+    let mut bindings = vec![
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+        KeyBinding::new("ctrl-p", ToggleCommandPalette, None),
+        KeyBinding::new("ctrl-shift-e", ToggleEditSessions, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-n", NewConnection, None),
+        KeyBinding::new("ctrl-r", RefreshFiles, None),
+        KeyBinding::new("ctrl-r", ReloadConnections, Some("Sidebar")),
+        KeyBinding::new("ctrl-u", UploadSingleFile, None),
+        KeyBinding::new("ctrl-shift-n", CreateDirectory, None),
+        KeyBinding::new("ctrl-f", FocusSearch, None),
+        KeyBinding::new("ctrl-shift-c", CopyCurrentPath, None),
+        KeyBinding::new("ctrl-w", CloseActiveTab, None),
+        KeyBinding::new("ctrl-shift-w", CloseAllTabs, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-[", NavigateBack, None),
+        KeyBinding::new("ctrl-]", NavigateForward, None),
+        KeyBinding::new("ctrl-up", NavigateUp, None),
+        KeyBinding::new("ctrl-shift-h", NavigateRoot, None),
+        KeyBinding::new("ctrl-l", EditPath, None),
+        KeyBinding::new("ctrl-shift-[", PreviousTab, None),
+        KeyBinding::new("ctrl-shift-]", NextTab, None),
+        KeyBinding::new("ctrl-1", ActivateTabByIndex { index: 0 }, None),
+        KeyBinding::new("ctrl-2", ActivateTabByIndex { index: 1 }, None),
+        KeyBinding::new("ctrl-3", ActivateTabByIndex { index: 2 }, None),
+        KeyBinding::new("ctrl-4", ActivateTabByIndex { index: 3 }, None),
+        KeyBinding::new("ctrl-5", ActivateTabByIndex { index: 4 }, None),
+        KeyBinding::new("ctrl-6", ActivateTabByIndex { index: 5 }, None),
+        KeyBinding::new("ctrl-7", ActivateTabByIndex { index: 6 }, None),
+        KeyBinding::new("ctrl-8", ActivateTabByIndex { index: 7 }, None),
+        KeyBinding::new("ctrl-9", ActivateTabByIndex { index: 8 }, None),
+    ];
+
+    // 全平台通用浏览器 / 文件管理器导航快捷键
+    bindings.extend([
+        KeyBinding::new("f5", RefreshFiles, None),
+        KeyBinding::new("alt-left", NavigateBack, None),
+        KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("alt-up", NavigateUp, None),
+        KeyBinding::new("alt-home", NavigateRoot, None),
+        KeyBinding::new("alt-d", EditPath, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
     ]);
+
+    cx.bind_keys(bindings);
 }
 
 pub fn open_or_show_main_window(

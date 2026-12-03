@@ -1,6 +1,6 @@
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::Path;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use opendal::{Entry, Metadata, Operator};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
+use uuid::Uuid;
 use zip::{write::FileOptions, CompressionMethod, ZipWriter};
 
 use crate::core::edit_session::RemoteFingerprint;
@@ -71,6 +72,22 @@ impl DirectoryUploadResult {
     /// 是否全部上传成功
     pub fn is_full_success(&self) -> bool {
         self.failed == 0
+    }
+}
+
+/// 批量 ZIP 下载结果：明确区分全部成功、部分成功与全部失败
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDownloadResult {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub failed_paths: Vec<String>,
+}
+
+impl BatchDownloadResult {
+    pub fn is_full_success(&self) -> bool {
+        self.failed == 0 && self.succeeded > 0
     }
 }
 
@@ -141,6 +158,22 @@ impl FileManager {
             .write_with_if_not_exists
     }
 
+    /// 当前后端的 `list` 操作是否直接提供文件大小与修改时间
+    pub fn list_provides_full_metadata(&self) -> bool {
+        let cap = self.operator.info().native_capability();
+        cap.list_has_content_length && cap.list_has_last_modified
+    }
+
+    /// 按当前后端能力将 `opendal::Entry` 转换为 `FileInfo`（未知的大小或修改时间保持为 `None`）
+    pub fn entry_to_file_info(&self, entry: &Entry) -> FileInfo {
+        let cap = self.operator.info().native_capability();
+        file_info_from_list_entry(
+            entry,
+            cap.list_has_content_length,
+            cap.list_has_last_modified,
+        )
+    }
+
     /// 列出给定路径下的文件和目录
     pub async fn list(&self, path: &str) -> Result<Vec<Entry>> {
         debug!("列出路径内容: {}", path);
@@ -173,6 +206,9 @@ impl FileManager {
         let started_at = std::time::Instant::now();
         let prefix = normalize_dir_prefix(path);
         let first_emit_threshold = first_emit_count.max(1);
+        let native_cap = self.operator.info().native_capability();
+        let list_has_size = native_cap.list_has_content_length;
+        let list_has_modified = native_cap.list_has_last_modified;
 
         let mut lister = self.operator.lister_with(&prefix).limit(1000).await?;
         let mut accumulated: Vec<FileInfo> = Vec::new();
@@ -196,7 +232,11 @@ impl FileManager {
                 continue;
             }
 
-            accumulated.push(file_info_from_entry(&entry, entry.metadata()));
+            accumulated.push(file_info_from_list_entry(
+                &entry,
+                list_has_size,
+                list_has_modified,
+            ));
 
             let count = accumulated.len();
             let should_emit_first = !emitted_first && count >= first_emit_threshold;
@@ -230,14 +270,13 @@ impl FileManager {
         Ok(accumulated)
     }
 
-    /// 按需为可见分页中的 `FileInfo` 补齐大小与修改时间（主要用于本地 `fs` 后端，
-    /// 避免大目录对全部数万条文件做 `stat`）。
+    /// 按需为 `FileInfo` 补齐大小与修改时间（主要用于本地 `fs` 后端）。
     pub async fn enrich_file_infos_metadata(&self, mut items: Vec<FileInfo>) -> Vec<FileInfo> {
-        let mut pending: Vec<(usize, String, bool)> = items
+        let mut pending: Vec<(usize, String)> = items
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.size.is_none() && item.modified.is_none())
-            .map(|(idx, item)| (idx, item.path.clone(), item.is_dir))
+            .filter(|(_, item)| item.modified.is_none() || (!item.is_dir && item.size.is_none()))
+            .map(|(idx, item)| (idx, item.path.clone()))
             .collect();
 
         if pending.is_empty() {
@@ -248,7 +287,7 @@ impl FileManager {
         let mut tasks: JoinSet<(usize, Option<Metadata>)> = JoinSet::new();
 
         for _ in 0..METADATA_STAT_CONCURRENCY {
-            let Some((index, path, _)) = iter.next() else {
+            let Some((index, path)) = iter.next() else {
                 break;
             };
             let op = self.operator.clone();
@@ -271,7 +310,7 @@ impl FileManager {
                     item.modified = meta.last_modified().map(|dt| dt.to_rfc3339());
                 }
             }
-            if let Some((index, path, _)) = iter.next() {
+            if let Some((index, path)) = iter.next() {
                 let op = self.operator.clone();
                 tasks.spawn(async move {
                     match op.stat(&path).await {
@@ -294,9 +333,12 @@ impl FileManager {
     /// Linux 都需要通过 stat 获取完整元数据。单个条目 stat 失败时保留 list
     /// 返回的基础信息，避免文件被并发删除或权限变化导致整个目录加载失败。
     pub async fn enrich_entries_metadata(&self, entries: Vec<Entry>) -> Vec<FileInfo> {
+        let cap = self.operator.info().native_capability();
+        let list_has_size = cap.list_has_content_length;
+        let list_has_modified = cap.list_has_last_modified;
         let mut results: Vec<FileInfo> = entries
             .iter()
-            .map(|entry| file_info_from_entry(entry, entry.metadata()))
+            .map(|entry| file_info_from_list_entry(entry, list_has_size, list_has_modified))
             .collect();
         let mut pending = entries.into_iter().enumerate();
         let mut tasks = JoinSet::new();
@@ -856,36 +898,13 @@ impl FileManager {
         Ok((false, false))
     }
 
-    /// 下载文件
+    /// 下载文件（复用流式写盘实现，大文件保持低内存占用）
     pub async fn download(&self, remote_path: &str, local_path: &Path) -> Result<()> {
-        debug!("下载文件: {} -> {}", remote_path, local_path.display());
-
-        let remote_path = normalize_path(remote_path);
-
-        // 检查远程文件是否存在
-        if !self.operator.exists(&remote_path).await? {
-            return Err(Error::new_not_found(&format!(
-                "远程文件不存在: {}",
-                remote_path
-            )));
-        }
-
-        // 创建本地目录（如果需要）
-        if let Some(parent) = local_path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-
-        let data = self.operator.read(&remote_path).await?;
-        let mut file = File::create(local_path)?;
-        file.write_all(&data.to_bytes())?;
-
-        info!("文件下载成功: {} -> {}", remote_path, local_path.display());
-        Ok(())
+        self.download_with_progress(remote_path, local_path, |_, _| {})
+            .await
     }
 
-    /// 下载带进度的大文件
+    /// 流式下载文件并逐块上报进度，写完临时文件后原子替换目标路径
     pub async fn download_with_progress<F>(
         &self,
         remote_path: &str,
@@ -895,12 +914,27 @@ impl FileManager {
     where
         F: FnMut(u64, u64) + Send + Sync,
     {
-        debug!("下载大文件: {} -> {}", remote_path, local_path.display());
+        debug!("流式下载文件: {} -> {}", remote_path, local_path.display());
 
         let remote_path = normalize_path(remote_path);
 
         // 检查远程文件是否存在并获取文件大小
-        let metadata = self.operator.stat(&remote_path).await?;
+        let metadata = match self.operator.stat(&remote_path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+                return Err(Error::new_not_found(&format!(
+                    "远程文件不存在: {}",
+                    remote_path
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if metadata.is_dir() {
+            return Err(Error::new_config(&format!(
+                "远程路径是目录，无法直接下载为单文件: {}",
+                remote_path
+            )));
+        }
         let total_size = metadata.content_length();
 
         // 创建本地目录（如果需要）
@@ -910,19 +944,53 @@ impl FileManager {
             }
         }
 
-        // 直接读取全部数据
-        let data = self.operator.read(&remote_path).await?;
-        progress_callback(data.len() as u64, total_size);
+        let part_path = sibling_temp_path(local_path, "mpfm-dl");
+        let download_result: Result<()> = async {
+            let file = File::create(&part_path)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
-        let mut file = File::create(local_path)?;
-        file.write_all(&data.to_bytes())?;
+            if total_size == 0 {
+                writer.flush()?;
+                progress_callback(0, 0);
+                return Ok(());
+            }
 
-        info!(
-            "大文件下载成功: {} -> {}",
-            remote_path,
-            local_path.display()
-        );
-        Ok(())
+            let reader = self.operator.reader(&remote_path).await?;
+            let mut stream = reader.into_stream(0..total_size).await?;
+            let mut downloaded = 0u64;
+
+            while let Some(chunk) = stream.try_next().await? {
+                for slice in chunk {
+                    writer.write_all(slice.as_ref())?;
+                    downloaded += slice.len() as u64;
+                }
+                progress_callback(downloaded, total_size);
+            }
+
+            writer.flush()?;
+            Ok(())
+        }
+        .await;
+
+        match download_result {
+            Ok(()) => {
+                if let Err(err) = std::fs::rename(&part_path, local_path) {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(err.into());
+                }
+                info!(
+                    "文件流式下载成功: {} -> {} ({} 字节)",
+                    remote_path,
+                    local_path.display(),
+                    total_size
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                Err(err)
+            }
+        }
     }
 
     /// 删除文件或目录（目录会递归删除）
@@ -1097,63 +1165,69 @@ impl FileManager {
         Ok(content)
     }
 
-    /// 批量下载文件并打包成ZIP（支持文件夹递归下载）
+    /// 批量下载文件并打包成ZIP（支持文件夹无截断递归下载、流式写入、明确返回成功与失败明细）
     pub async fn batch_download_as_zip(
         &self,
         file_paths: &[String],
         save_path: &str,
-    ) -> Result<()> {
+    ) -> Result<BatchDownloadResult> {
         info!("开始批量下载 {} 个项目到: {}", file_paths.len(), save_path);
 
+        let save_target = Path::new(save_path);
         // 创建本地目录（如果需要）
-        if let Some(parent) = Path::new(save_path).parent() {
+        if let Some(parent) = save_target.parent() {
             if !parent.exists() {
                 std::fs::create_dir_all(parent)?;
             }
         }
 
-        let file = File::create(save_path)?;
-        let mut zip = ZipWriter::new(file);
-        let options = FileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o755);
-
-        // 收集所有需要下载的文件路径
         let mut all_files_to_download = Vec::new();
+        let mut seen_files = std::collections::HashSet::new();
+        let mut failed_paths = Vec::new();
 
         for file_path in file_paths {
             let normalized_path = normalize_path(file_path);
 
-            // 检查路径是否存在
-            if !self.operator.exists(&normalized_path).await? {
-                debug!("跳过不存在的路径: {}", file_path);
-                continue;
-            }
-
-            // 获取元数据
-            let metadata = self.operator.stat(&normalized_path).await?;
+            let metadata = match self.operator.stat(&normalized_path).await {
+                Ok(meta) => meta,
+                Err(e) => {
+                    warn!("批量下载跳过无法访问的路径 {}: {}", file_path, e);
+                    failed_paths.push(file_path.clone());
+                    continue;
+                }
+            };
 
             if metadata.is_dir() {
-                // 如果是目录，递归获取所有文件
                 debug!("递归处理目录: {}", file_path);
                 match self.list_files_recursive(file_path).await {
                     Ok(recursive_files) => {
-                        all_files_to_download.extend(recursive_files);
+                        for f in recursive_files {
+                            if seen_files.insert(f.clone()) {
+                                all_files_to_download.push(f);
+                            }
+                        }
                     }
                     Err(e) => {
-                        debug!("递归列出目录 {} 失败: {}", file_path, e);
-                        continue;
+                        warn!("递归列出目录 {} 失败: {}", file_path, e);
+                        failed_paths.push(file_path.clone());
                     }
                 }
-            } else {
-                // 如果是文件，直接添加
+            } else if seen_files.insert(file_path.clone()) {
                 all_files_to_download.push(file_path.clone());
             }
         }
 
         info!("总共需要下载 {} 个文件", all_files_to_download.len());
 
-        // 下载所有文件到ZIP
+        let part_path = sibling_temp_path(save_target, "mpfm-zip");
+        let file = File::create(&part_path)?;
+        let mut zip = ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+        let options = FileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(0o755);
+
+        let mut succeeded = 0usize;
+
         for (index, file_path) in all_files_to_download.iter().enumerate() {
             debug!(
                 "下载文件 {}/{}: {}",
@@ -1163,77 +1237,145 @@ impl FileManager {
             );
 
             let normalized_path = normalize_path(file_path);
+            let metadata = match self.operator.stat(&normalized_path).await {
+                Ok(meta) if !meta.is_dir() => meta,
+                Ok(_) => continue,
+                Err(e) => {
+                    warn!("批量下载获取文件信息失败 {}: {}", file_path, e);
+                    failed_paths.push(file_path.clone());
+                    continue;
+                }
+            };
 
-            // 再次检查文件是否存在（防止递归过程中文件被删除）
-            if !self.operator.exists(&normalized_path).await? {
-                debug!("跳过不存在的文件: {}", file_path);
+            let total_size = metadata.content_length();
+            let archive_name = file_path.strip_prefix('/').unwrap_or(file_path);
+
+            let mut stream_opt = if total_size > 0 {
+                match self.operator.reader(&normalized_path).await {
+                    Ok(reader) => match reader.into_stream(0..total_size).await {
+                        Ok(stream) => Some(stream),
+                        Err(e) => {
+                            warn!("创建文件读取流失败 {}: {}", file_path, e);
+                            failed_paths.push(file_path.clone());
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        warn!("打开文件读取器失败 {}: {}", file_path, e);
+                        failed_paths.push(file_path.clone());
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Err(e) = zip.start_file(archive_name, options) {
+                warn!("创建ZIP文件条目失败 {}: {}", archive_name, e);
+                failed_paths.push(file_path.clone());
                 continue;
             }
 
-            // 读取文件内容
-            match self.operator.read(&normalized_path).await {
-                Ok(data) => {
-                    // 生成ZIP内的文件名（去掉前导斜杠）
-                    let archive_name = file_path.strip_prefix('/').unwrap_or(file_path);
-
-                    // 添加文件到ZIP
-                    if let Err(e) = zip.start_file(archive_name, options) {
-                        debug!("创建ZIP文件条目失败 {}: {}", archive_name, e);
-                        continue;
-                    }
-
-                    if let Err(e) = zip.write_all(&data.to_bytes()) {
-                        debug!("写入ZIP文件数据失败 {}: {}", archive_name, e);
-                        continue;
+            let mut entry_ok = true;
+            if let Some(stream) = stream_opt.as_mut() {
+                loop {
+                    match stream.try_next().await {
+                        Ok(Some(chunk)) => {
+                            for slice in chunk {
+                                if let Err(e) = zip.write_all(slice.as_ref()) {
+                                    warn!("写入ZIP文件数据失败 {}: {}", archive_name, e);
+                                    entry_ok = false;
+                                    break;
+                                }
+                            }
+                            if !entry_ok {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            warn!("读取文件内容失败 {}: {}", file_path, e);
+                            entry_ok = false;
+                            break;
+                        }
                     }
                 }
-                Err(e) => {
-                    debug!("读取文件内容失败 {}: {}", file_path, e);
-                    continue;
-                }
+            }
+
+            if entry_ok {
+                succeeded += 1;
+            } else {
+                failed_paths.push(file_path.clone());
             }
         }
 
-        zip.finish()?;
-        info!("批量下载完成，ZIP文件保存到: {}", save_path);
-        Ok(())
+        let failed = failed_paths.len();
+        let total = succeeded + failed;
+
+        if succeeded == 0 {
+            drop(zip);
+            let _ = std::fs::remove_file(&part_path);
+            let detail = if failed_paths.is_empty() {
+                "所选路径中没有可下载的文件".to_string()
+            } else {
+                format!(
+                    "批量下载全部失败（共 {} 项失败: {}）",
+                    failed,
+                    failed_paths
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            return Err(Error::new_protocol(&detail));
+        }
+
+        if let Err(e) = zip.finish() {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&part_path, save_target) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e.into());
+        }
+
+        info!(
+            "批量下载完成，ZIP文件保存到: {}（成功 {}, 失败 {}）",
+            save_path, succeeded, failed
+        );
+        Ok(BatchDownloadResult {
+            total,
+            succeeded,
+            failed,
+            failed_paths,
+        })
     }
 
-    /// 递归列出目录下的所有文件（不包括目录）- 使用迭代方式避免递归问题
+    /// 递归列出目录下的所有文件（不包括目录）- 使用迭代与流式列举，不设 1000 条静默截断
     pub async fn list_files_recursive(&self, path: &str) -> Result<Vec<String>> {
         debug!("递归列出目录下所有文件: {}", path);
 
-        let mut all_files = std::collections::HashSet::new(); // 使用HashSet防止重复
+        let mut all_files = std::collections::HashSet::new();
         let mut dirs_to_visit = vec![path.to_string()];
         let mut visited_dirs = std::collections::HashSet::new();
-        let max_items = 1000; // 防止无限制地收集文件
 
         while let Some(current_dir) = dirs_to_visit.pop() {
-            // 规范化当前目录路径，确保一致性
             let normalized_current_dir = if current_dir.starts_with('/') {
                 current_dir.clone()
             } else {
                 format!("/{}", current_dir)
             };
 
-            // 防止无限循环
-            if visited_dirs.contains(&normalized_current_dir) {
+            if !visited_dirs.insert(normalized_current_dir.clone()) {
                 debug!("跳过已访问的目录: {}", normalized_current_dir);
                 continue;
             }
-            visited_dirs.insert(normalized_current_dir.clone());
-
-            // 限制文件数量，防止内存溢出
-            if all_files.len() >= max_items {
-                debug!("达到最大文件数量限制 {}, 停止递归", max_items);
-                break;
-            }
 
             let normalized_path = normalize_path(&current_dir);
-
-            // 确保路径以 / 结尾（对于目录）
             let list_path = if normalized_path.is_empty() {
-                "".to_string()
+                String::new()
             } else if normalized_path.ends_with('/') {
                 normalized_path
             } else {
@@ -1242,61 +1384,41 @@ impl FileManager {
 
             debug!("处理目录: {} (原始路径: {})", list_path, current_dir);
 
-            // 获取目录内容
-            match self.operator.list(&list_path).await {
-                Ok(entries) => {
-                    debug!("目录 {} 包含 {} 个条目", list_path, entries.len());
+            let mut lister = self.operator.lister_with(&list_path).limit(1000).await?;
+            while let Some(entry) = lister.try_next().await? {
+                let entry_name = entry.name();
+                let entry_path = entry.path();
 
-                    for entry in entries {
-                        let entry_name = entry.name();
-                        let entry_path = entry.path();
-
-                        // 跳过特殊目录
-                        if entry_name == "." || entry_name == ".." {
-                            continue;
-                        }
-
-                        if entry.metadata().is_dir() {
-                            if is_self_referential_dir_entry(&list_path, &entry) {
-                                continue;
-                            }
-
-                            // 如果是目录，添加到待访问列表
-                            let sub_dir_path = if entry_path.starts_with('/') {
-                                entry_path.to_string()
-                            } else {
-                                format!("/{}", entry_path)
-                            };
-
-                            debug!("发现子目录: {}", sub_dir_path);
-
-                            // 防止重复添加目录，使用规范化的路径进行比较
-                            if !visited_dirs.contains(&sub_dir_path) {
-                                dirs_to_visit.push(sub_dir_path);
-                            }
-                        } else {
-                            // 添加文件到结果，使用规范化的路径
-                            let file_path = if entry_path.starts_with('/') {
-                                entry_path.to_string()
-                            } else {
-                                format!("/{}", entry_path)
-                            };
-
-                            debug!("找到文件: {}", file_path);
-                            // 使用HashSet自动去重
-                            all_files.insert(file_path);
-                        }
-                    }
-                }
-                Err(e) => {
-                    debug!("无法列出目录 {}: {}", list_path, e);
-                    // 继续处理其他目录
+                if entry_name == "." || entry_name == ".." {
                     continue;
+                }
+
+                if entry.metadata().is_dir() {
+                    if is_self_referential_dir_entry(&list_path, &entry) {
+                        continue;
+                    }
+
+                    let sub_dir_path = if entry_path.starts_with('/') {
+                        entry_path.to_string()
+                    } else {
+                        format!("/{}", entry_path)
+                    };
+
+                    if !visited_dirs.contains(&sub_dir_path) {
+                        dirs_to_visit.push(sub_dir_path);
+                    }
+                } else {
+                    let file_path = if entry_path.starts_with('/') {
+                        entry_path.to_string()
+                    } else {
+                        format!("/{}", entry_path)
+                    };
+
+                    all_files.insert(file_path);
                 }
             }
         }
 
-        // 将HashSet转换为Vec并排序
         let mut result: Vec<String> = all_files.into_iter().collect();
         result.sort();
 
@@ -1361,7 +1483,10 @@ impl CopyResult {
 
 /// 跨 Operator 流式复制单个远程文件
 ///
-/// `overwrite` 为 true 时，若目标已存在则先删除再写入，使前端的覆盖确认与后端语义一致。
+/// - 使用单条连续读取流（`into_stream`），避免大文件每 1 MiB 触发一次独立后端读取；
+/// - 覆盖写入时不会在写完前删除原件：支持 `rename` 的后端（如 FS / FTP）先写入同级临时文件再原子提交，
+///   取消或失败时保留原件；不支持 `rename` 的后端（如 S3）直接通过单次 writer 写入并在取消时 `abort`，
+///   确保原对象不被破坏。
 pub async fn copy_remote_file_between_operators<F>(
     src: &Operator,
     dst: &Operator,
@@ -1382,19 +1507,13 @@ where
     let normalized_src = normalize_path(src_path);
     let normalized_dst = normalize_path(dst_path);
 
-    if !src.exists(&normalized_src).await? {
-        return Err(Error::new_not_found(&format!("源文件不存在: {}", src_path)));
-    }
-
-    if dst.exists(&normalized_dst).await? {
-        if !overwrite {
-            return Err(Error::new_config(&format!("目标路径已存在: {}", dst_path)));
+    let metadata = match src.stat(&normalized_src).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+            return Err(Error::new_not_found(&format!("源文件不存在: {}", src_path)));
         }
-        debug!("目标已存在，覆盖写入前删除: {}", dst_path);
-        dst.delete(&normalized_dst).await?;
-    }
-
-    let metadata = src.stat(&normalized_src).await?;
+        Err(e) => return Err(e.into()),
+    };
     if metadata.is_dir() {
         return Err(Error::new_config(&format!(
             "源路径是目录，请通过目录复制流程处理: {}",
@@ -1402,50 +1521,149 @@ where
         )));
     }
 
+    let dst_exists = dst.exists(&normalized_dst).await?;
+    if dst_exists && !overwrite {
+        return Err(Error::new_config(&format!("目标路径已存在: {}", dst_path)));
+    }
+
     let total_size = metadata.content_length();
     let file_name = remote_basename(src_path)?;
     progress_callback(0, total_size, &file_name);
 
-    // 空文件无需读写，直接关闭 writer 即可完成
-    if total_size == 0 {
-        let mut writer = dst.writer(&normalized_dst).await?;
-        writer.close().await?;
-        info!("跨连接复制成功(空文件): {} -> {}", src_path, dst_path);
-        return Ok(());
+    if is_cancelled(&cancel_flag) {
+        return Err(Error::new_cancelled("复制已被用户取消"));
     }
 
-    let reader = src.reader(&normalized_src).await?;
-    let mut writer = dst.writer(&normalized_dst).await?;
+    let use_temp_and_rename = dst_exists && dst.info().full_capability().rename;
+    let (write_target, backup_path) = if use_temp_and_rename {
+        let token = Uuid::new_v4().simple().to_string();
+        let (parent, dst_name) = normalized_dst
+            .rsplit_once('/')
+            .unwrap_or(("", normalized_dst.as_str()));
+        let prefix = if parent.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", parent)
+        };
+        (
+            format!("{}.{}.mpfm-copy-{}.tmp", prefix, dst_name, token),
+            Some(format!("{}.{}.mpfm-copy-{}.bak", prefix, dst_name, token)),
+        )
+    } else {
+        (normalized_dst.clone(), None)
+    };
 
-    let copy_result: Result<()> = async {
-        let mut transferred = 0u64;
-        while transferred < total_size {
-            if is_cancelled(&cancel_flag) {
-                return Err(Error::new_cancelled("复制已被用户取消"));
-            }
-            let end = std::cmp::min(transferred + UPLOAD_CHUNK_SIZE as u64, total_size);
-            let buffer = reader.read(transferred..end).await?;
-            if buffer.is_empty() {
-                break;
-            }
-            writer.write(buffer.to_bytes()).await?;
-            transferred += buffer.len() as u64;
-            progress_callback(transferred, total_size, &file_name);
-        }
+    let mut writer = dst.writer(&write_target).await?;
+
+    let copy_result: Result<()> = if total_size == 0 {
         Ok(())
-    }
-    .await;
+    } else {
+        async {
+            let reader = src.reader(&normalized_src).await?;
+            let mut stream = reader.into_stream(0..total_size).await?;
+            let mut transferred = 0u64;
 
-    match copy_result {
-        Ok(()) => {
-            writer.close().await?;
-            info!("跨连接复制成功: {} -> {}", src_path, dst_path);
+            while transferred < total_size {
+                if is_cancelled(&cancel_flag) {
+                    return Err(Error::new_cancelled("复制已被用户取消"));
+                }
+                let Some(chunk) = stream.try_next().await? else {
+                    break;
+                };
+                if is_cancelled(&cancel_flag) {
+                    return Err(Error::new_cancelled("复制已被用户取消"));
+                }
+                let chunk_len = chunk.len() as u64;
+                if chunk_len == 0 {
+                    continue;
+                }
+                writer.write(chunk).await?;
+                transferred += chunk_len;
+                progress_callback(transferred, total_size, &file_name);
+            }
             Ok(())
         }
-        Err(e) => {
-            let _ = writer.abort().await;
-            Err(e)
+        .await
+    };
+
+    if let Err(e) = copy_result {
+        let _ = writer.abort().await;
+        if use_temp_and_rename || !dst_exists {
+            let _ = dst.delete(&write_target).await;
         }
+        return Err(e);
+    }
+
+    if let Err(e) = writer.close().await {
+        if use_temp_and_rename || !dst_exists {
+            let _ = dst.delete(&write_target).await;
+        }
+        return Err(e.into());
+    }
+
+    if let Some(backup_path) = backup_path {
+        let _ = dst.delete(&backup_path).await;
+        if let Err(error) = dst.rename(&normalized_dst, &backup_path).await {
+            let _ = dst.delete(&write_target).await;
+            return Err(error.into());
+        }
+        if let Err(error) = dst.rename(&write_target, &normalized_dst).await {
+            if let Err(rollback_error) = dst.rename(&backup_path, &normalized_dst).await {
+                let _ = dst.delete(&write_target).await;
+                return Err(Error::new_protocol(&format!(
+                    "覆盖目标失败，且恢复原文件失败；原文件可能仍保存在 {}：覆盖错误: {}；恢复错误: {}",
+                    backup_path, error, rollback_error
+                )));
+            }
+            let _ = dst.delete(&write_target).await;
+            return Err(error.into());
+        }
+        if let Err(error) = dst.delete(&backup_path).await {
+            warn!(
+                "覆盖复制成功，但清理备份文件失败 {}: {}",
+                backup_path, error
+            );
+        }
+    }
+
+    info!("跨连接复制成功: {} -> {}", src_path, dst_path);
+    Ok(())
+}
+
+fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
+    let token = Uuid::new_v4().simple().to_string();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let temp_name = format!(".{}.{}-{}.part", file_name, tag, token);
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
+    }
+}
+
+fn file_info_from_list_entry(
+    entry: &Entry,
+    list_has_size: bool,
+    list_has_modified: bool,
+) -> FileInfo {
+    let metadata = entry.metadata();
+    let is_dir = metadata.is_dir();
+    FileInfo {
+        name: entry.name().to_string(),
+        path: entry.path().to_string(),
+        is_dir,
+        size: if !is_dir && list_has_size {
+            Some(metadata.content_length())
+        } else {
+            None
+        },
+        modified: if list_has_modified {
+            metadata.last_modified().map(|dt| dt.to_rfc3339())
+        } else {
+            None
+        },
     }
 }
 
@@ -1613,20 +1831,16 @@ fn normalize_dir_prefix(path: &str) -> String {
     }
 }
 
-/// 判断目录条目是否为当前列表路径的自引用 folder marker
+/// 判断目录条目是否为当前列表路径的自引用 folder marker（包括根目录自身 `"/"`）
 ///
-/// S3 等对象存储在列出目录时可能返回当前目录自身的 marker 对象，
-/// 例如进入 `myfolder/` 后仍能看到名为 `myfolder` 的文件夹条目。
+/// S3 等对象存储与 OpenDAL `lister_with` 在列出目录时可能返回当前目录自身的 marker 条目，
+/// 例如根目录 `"/"` 或子目录 `"myfolder/"` 自身。
 fn is_self_referential_dir_entry(list_prefix: &str, entry: &Entry) -> bool {
     if !entry.metadata().is_dir() {
         return false;
     }
 
     let prefix = normalize_dir_prefix(list_prefix);
-    if prefix.is_empty() {
-        return false;
-    }
-
     normalize_dir_prefix(entry.path()) == prefix
 }
 
@@ -2214,5 +2428,193 @@ mod tests {
         assert_eq!(normalize_dir_prefix("parent/child"), prefix);
         assert_ne!(normalize_dir_prefix("parent/child/grandchild/"), prefix);
         assert_ne!(normalize_dir_prefix("parent/child/file.txt"), prefix);
+    }
+
+    #[tokio::test]
+    async fn test_copy_remote_file_cancel_during_overwrite_preserves_original() {
+        let (src, _src_temp) = create_test_operator().await;
+        let (dst, dst_temp) = create_test_operator().await;
+
+        // 源端写入 3 MiB 数据以触发多次流式进度回调
+        let payload = vec![b'X'; 3 * 1024 * 1024];
+        src.write("big.bin", payload).await.unwrap();
+        // 目标端已有重要旧文件
+        let original = b"original-precious-content".to_vec();
+        dst.write("big.bin", original.clone()).await.unwrap();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_in_cb = cancel_flag.clone();
+        let res = copy_remote_file_between_operators(
+            &src,
+            &dst,
+            "/big.bin",
+            "/big.bin",
+            true,
+            move |_, _, _| {
+                cancel_in_cb.store(true, Ordering::Relaxed);
+            },
+            Some(cancel_flag),
+        )
+        .await;
+
+        assert!(res.is_err(), "取消复制应返回错误");
+        assert!(res.unwrap_err().is_cancelled(), "错误类型应为 Cancelled");
+
+        let preserved = dst.read("big.bin").await.unwrap().to_vec();
+        assert_eq!(
+            preserved, original,
+            "取消覆盖复制后原目标文件内容必须保持完整"
+        );
+
+        // 确认没有残留临时文件
+        let entries: Vec<String> = std::fs::read_dir(dst_temp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["big.bin".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_list_files_recursive_and_zip_exceeds_1000_files() {
+        let (operator, temp_dir) = create_test_operator().await;
+        // 顶层 1000 个文件 + 子目录 1 个文件
+        for i in 0..1000 {
+            let p = temp_dir.path().join(format!("f_{i:04}.txt"));
+            std::fs::write(p, format!("v{i}")).unwrap();
+        }
+        std::fs::create_dir_all(temp_dir.path().join("nested")).unwrap();
+        std::fs::write(temp_dir.path().join("nested/deep.txt"), "deep-data").unwrap();
+
+        let fm = FileManager::new(operator);
+        let listed = fm.list_files_recursive("/").await.unwrap();
+        assert_eq!(listed.len(), 1001);
+        assert!(
+            listed.iter().any(|p| p == "/nested/deep.txt"),
+            "递归遍历超过 1000 个文件后不应漏掉子目录文件"
+        );
+
+        let zip_dir = TempDir::new().unwrap();
+        let zip_path = zip_dir.path().join("all_1001.zip");
+        let summary = fm
+            .batch_download_as_zip(&["/".to_string()], zip_path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(summary.total, 1001);
+        assert_eq!(summary.succeeded, 1001);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.is_full_success());
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 1001);
+    }
+
+    #[tokio::test]
+    async fn test_batch_download_reports_missing_and_partial_failures() {
+        let (operator, _temp_dir) = create_test_operator().await;
+        setup_test_files(&operator).await.unwrap();
+        let fm = FileManager::new(operator);
+
+        // 1. 全部文件缺失：必须返回错误且不遗留空 ZIP
+        let zip_dir = TempDir::new().unwrap();
+        let missing_only_zip = zip_dir.path().join("missing_only.zip");
+        let err = fm
+            .batch_download_as_zip(
+                &["/does_not_exist.txt".to_string()],
+                missing_only_zip.to_str().unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(!missing_only_zip.exists(), "全部失败时不应遗留空 ZIP 文件");
+
+        // 2. 部分成功、部分失败：明确返回成功数、失败数与失败路径
+        let partial_zip = zip_dir.path().join("partial.zip");
+        let summary = fm
+            .batch_download_as_zip(
+                &["/file1.txt".to_string(), "/vanished.txt".to_string()],
+                partial_zip.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.failed, 1);
+        assert!(!summary.is_full_success());
+        assert_eq!(summary.failed_paths.len(), 1);
+        assert!(partial_zip.exists());
+
+        let file = std::fs::File::open(&partial_zip).unwrap();
+        let archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_download_with_progress_streams_chunks() {
+        let (operator, _temp_dir) = create_test_operator().await;
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        operator.write("stream.bin", payload.clone()).await.unwrap();
+
+        let fm = FileManager::new(operator);
+        let out_dir = TempDir::new().unwrap();
+        let out_path = out_dir.path().join("stream.bin");
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        let last_seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_cb = last_seen.clone();
+
+        fm.download_with_progress("/stream.bin", &out_path, move |done, total| {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            assert!(done <= total);
+            let prev = last_cb.swap(done, Ordering::Relaxed);
+            assert!(done >= prev);
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            calls.load(Ordering::Relaxed) >= 2,
+            "流式下载应分块触发多次进度回调"
+        );
+        assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn test_fs_list_stream_preserves_unknown_metadata_and_enriches() {
+        let (operator, _temp_dir) = create_test_operator().await;
+        operator.write("a.txt", "hello").await.unwrap();
+        operator.write("b.txt", "world 12345").await.unwrap();
+        operator.write("c.txt", "xyz").await.unwrap();
+
+        let fm = FileManager::new(operator);
+        assert!(!fm.list_provides_full_metadata());
+
+        let raw = fm
+            .list_stream_batches("/", 50, None, |_, _| true)
+            .await
+            .unwrap();
+        assert_eq!(raw.len(), 3);
+        for item in &raw {
+            assert!(
+                item.size.is_none(),
+                "FS 列表未 stat 前不应伪造 Some(0): {:?}",
+                item
+            );
+            assert!(item.modified.is_none());
+        }
+
+        let enriched = fm.enrich_file_infos_metadata(raw).await;
+        let sizes: std::collections::HashMap<String, u64> = enriched
+            .iter()
+            .map(|f| (f.name.clone(), f.size.expect("stat 后应有真实大小")))
+            .collect();
+        assert_eq!(sizes.get("a.txt"), Some(&5));
+        assert_eq!(sizes.get("b.txt"), Some(&11));
+        assert_eq!(sizes.get("c.txt"), Some(&3));
+        assert!(enriched.iter().all(|f| f.modified.is_some()));
     }
 }

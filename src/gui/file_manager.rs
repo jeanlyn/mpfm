@@ -13,6 +13,7 @@ use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, WindowExt
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::commands::cache::{self, FileSortField, SortDirection};
 use crate::commands::editor::{self, EditSessionStatus};
 use crate::commands::file::{self, DirectoryStreamUpdate, UploadProgressPayload};
 
@@ -452,10 +453,17 @@ impl MpfmApp {
                                 Button::new("fm-back-btn")
                                     .small()
                                     .icon(lucide("arrow-left"))
-                                    .tooltip(s.pick(
-                                        "后退 (⌘[ / ⌥← / 鼠标侧键)",
-                                        "Back (⌘[ / ⌥← / Mouse Back)",
-                                    ))
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        s.pick(
+                                            "后退 (鼠标侧键 / ⌘[ / ⌥← / Backspace)",
+                                            "Back (Mouse Back / ⌘[ / ⌥← / Backspace)",
+                                        )
+                                    } else {
+                                        s.pick(
+                                            "后退 (鼠标侧键 / Alt+← / Ctrl+[ / Backspace)",
+                                            "Back (Mouse Back / Alt+← / Ctrl+[ / Backspace)",
+                                        )
+                                    })
                                     .disabled(!can_back)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.navigate_active_tab_back(window, cx);
@@ -465,10 +473,17 @@ impl MpfmApp {
                                 Button::new("fm-forward-btn")
                                     .small()
                                     .icon(lucide("arrow-right"))
-                                    .tooltip(s.pick(
-                                        "前进 (⌘] / ⌥→ / 鼠标侧键)",
-                                        "Forward (⌘] / ⌥→ / Mouse Forward)",
-                                    ))
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        s.pick(
+                                            "前进 (鼠标侧键 / ⌘] / ⌥→ / Shift+Backspace)",
+                                            "Forward (Mouse Forward / ⌘] / ⌥→ / Shift+Backspace)",
+                                        )
+                                    } else {
+                                        s.pick(
+                                            "前进 (鼠标侧键 / Alt+→ / Ctrl+] / Shift+Backspace)",
+                                            "Forward (Mouse Forward / Alt+→ / Ctrl+] / Shift+Backspace)",
+                                        )
+                                    })
                                     .disabled(!can_forward)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.navigate_active_tab_forward(window, cx);
@@ -478,7 +493,14 @@ impl MpfmApp {
                                 Button::new("fm-root-btn")
                                     .small()
                                     .icon(lucide("house"))
-                                    .tooltip(s.root_dir())
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        s.pick("根目录 (⌘⇧H / ⌥Home)", "Root (⌘⇧H / ⌥Home)")
+                                    } else {
+                                        s.pick(
+                                            "根目录 (Alt+Home / Ctrl+Shift+H)",
+                                            "Root (Alt+Home / Ctrl+Shift+H)",
+                                        )
+                                    })
                                     .disabled(at_root)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.navigate_active_tab_to("/".to_string(), window, cx);
@@ -488,7 +510,14 @@ impl MpfmApp {
                                 Button::new("fm-up-btn")
                                     .small()
                                     .icon(lucide("arrow-up"))
-                                    .tooltip(s.parent_dir())
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        s.pick("上级目录 (⌘↑ / ⌥↑)", "Parent Folder (⌘↑ / ⌥↑)")
+                                    } else {
+                                        s.pick(
+                                            "上级目录 (Alt+↑ / Ctrl+↑)",
+                                            "Parent Folder (Alt+↑ / Ctrl+↑)",
+                                        )
+                                    })
                                     .disabled(at_root)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.navigate_active_tab_up(window, cx);
@@ -498,7 +527,11 @@ impl MpfmApp {
                                 Button::new("fm-refresh-btn")
                                     .small()
                                     .icon(lucide("refresh-cw"))
-                                    .tooltip(s.refresh())
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        s.pick("刷新 (⌘R / F5)", "Refresh (⌘R / F5)")
+                                    } else {
+                                        s.pick("刷新 (Ctrl+R / F5)", "Refresh (Ctrl+R / F5)")
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_active_tab(window, cx);
                                     })),
@@ -739,9 +772,108 @@ impl MpfmApp {
                                 })),
                         ),
                     )
-                    .child(div().flex_1().min_w(px(180.0)).child(s.name()))
-                    .child(div().w(px(100.0)).text_right().pr_3().child(s.size()))
-                    .child(div().w(px(140.0)).child(s.modified()))
+                    .child({
+                        let active = tab.sort_field == FileSortField::Name;
+                        let icon = if active {
+                            if tab.sort_direction == SortDirection::Asc {
+                                lucide("arrow-up")
+                                    .size(px(12.0))
+                                    .text_color(theme.primary)
+                            } else {
+                                lucide("arrow-down")
+                                    .size(px(12.0))
+                                    .text_color(theme.primary)
+                            }
+                        } else {
+                            lucide("arrow-up-down")
+                                .size(px(11.0))
+                                .text_color(theme.muted_foreground.opacity(0.45))
+                        };
+                        div()
+                            .id("fm-sort-name")
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .when(active, |el| el.text_color(theme.foreground))
+                            .hover(|st| st.text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_active_tab_sort(FileSortField::Name, window, cx);
+                            }))
+                            .child(s.name())
+                            .child(icon)
+                    })
+                    .child({
+                        let active = tab.sort_field == FileSortField::Size;
+                        let icon = if active {
+                            if tab.sort_direction == SortDirection::Asc {
+                                lucide("arrow-up")
+                                    .size(px(12.0))
+                                    .text_color(theme.primary)
+                            } else {
+                                lucide("arrow-down")
+                                    .size(px(12.0))
+                                    .text_color(theme.primary)
+                            }
+                        } else {
+                            lucide("arrow-up-down")
+                                .size(px(11.0))
+                                .text_color(theme.muted_foreground.opacity(0.45))
+                        };
+                        div()
+                            .id("fm-sort-size")
+                            .w(px(100.0))
+                            .h_full()
+                            .pr_3()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .cursor_pointer()
+                            .when(active, |el| el.text_color(theme.foreground))
+                            .hover(|st| st.text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_active_tab_sort(FileSortField::Size, window, cx);
+                            }))
+                            .child(s.size())
+                            .child(icon)
+                    })
+                    .child({
+                        let active = tab.sort_field == FileSortField::Modified;
+                        let icon = if active {
+                            if tab.sort_direction == SortDirection::Asc {
+                                lucide("arrow-up")
+                                    .size(px(12.0))
+                                    .text_color(theme.primary)
+                            } else {
+                                lucide("arrow-down")
+                                    .size(px(12.0))
+                                    .text_color(theme.primary)
+                            }
+                        } else {
+                            lucide("arrow-up-down")
+                                .size(px(11.0))
+                                .text_color(theme.muted_foreground.opacity(0.45))
+                        };
+                        div()
+                            .id("fm-sort-modified")
+                            .w(px(140.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .when(active, |el| el.text_color(theme.foreground))
+                            .hover(|st| st.text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_active_tab_sort(FileSortField::Modified, window, cx);
+                            }))
+                            .child(s.modified())
+                            .child(icon)
+                    })
                     .child(div().w(px(184.0)).text_right().child(s.actions())),
             )
             // 6. 文件列表内容区
@@ -2081,6 +2213,45 @@ impl MpfmApp {
         self.goto_active_tab_page(0, window, cx);
     }
 
+    fn toggle_active_tab_sort(
+        &mut self,
+        field: FileSortField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((is_searching, can_sort_in_place, sort_field, sort_direction)) =
+            self.active_tab_mut().map(|tab| {
+                if tab.sort_field == field {
+                    tab.sort_direction = tab.sort_direction.toggled();
+                } else {
+                    tab.sort_field = field;
+                    tab.sort_direction = field.default_direction();
+                }
+                tab.page = 0;
+                (
+                    tab.is_searching,
+                    tab.pagination_mode == PaginationMode::All
+                        && !tab.loading
+                        && !tab.streaming_more,
+                    tab.sort_field,
+                    tab.sort_direction,
+                )
+            })
+        else {
+            return;
+        };
+
+        if !is_searching && can_sort_in_place {
+            if let Some(tab) = self.active_tab_mut() {
+                cache::sort_file_infos_by(&mut tab.files, sort_field, sort_direction);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.goto_active_tab_page(0, window, cx);
+    }
+
     /// 智能加载目录：优先 0ms 命中内存缓存；未命中时流式增量拉取（首屏 1 次请求秒开），
     /// 后台流式补齐其余条目并写入缓存，切换目录时自动取消旧流。
     pub fn load_tab_files(
@@ -2103,12 +2274,12 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let page_size = self
+        let (page_size, sort_field, sort_direction) = self
             .tabs
             .iter()
             .find(|t| t.connection_id == connection_id)
-            .map(|t| t.page_size)
-            .unwrap_or(50);
+            .map(|t| (t.page_size, t.sort_field, t.sort_direction))
+            .unwrap_or((50, FileSortField::Name, SortDirection::Asc));
 
         // 取消该标签页上一次仍在后台执行的流式拉取，并分配新的请求序号防乱序回写
         let req_id = if let Some(tab) = self
@@ -2128,9 +2299,14 @@ impl MpfmApp {
 
         // 快路径：非强制刷新且命中已完成内存缓存时同步零延迟渲染，无 loading 闪烁
         if !force_refresh {
-            if let Some((files, total, _complete)) =
-                file::try_get_cached_directory_page(&connection_id, &path, page, page_size)
-            {
+            if let Some((files, total, _complete)) = file::try_get_cached_directory_page(
+                &connection_id,
+                &path,
+                page,
+                page_size,
+                sort_field,
+                sort_direction,
+            ) {
                 if let Some(tab) = self
                     .tabs
                     .iter_mut()
@@ -2174,6 +2350,8 @@ impl MpfmApp {
                 p,
                 page,
                 page_size,
+                sort_field,
+                sort_direction,
                 force_refresh,
                 cancel_for_task,
                 tx,
@@ -2252,7 +2430,7 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let req_id = if let Some(tab) = self
+        let (req_id, sort_field, sort_direction) = if let Some(tab) = self
             .tabs
             .iter_mut()
             .find(|t| t.connection_id == connection_id)
@@ -2263,15 +2441,25 @@ impl MpfmApp {
             tab.streaming_more = false;
             tab.error = None;
             tab.page = page;
-            tab.list_request_id
+            (tab.list_request_id, tab.sort_field, tab.sort_direction)
         } else {
             return;
         };
         cx.notify();
 
         let cid = connection_id.clone();
-        let rx =
-            spawn_tokio(async move { file::search_files(cid, path, query, page, page_size).await });
+        let rx = spawn_tokio(async move {
+            file::search_files_sorted(
+                cid,
+                path,
+                query,
+                page,
+                page_size,
+                sort_field,
+                sort_direction,
+            )
+            .await
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(resp) = rx.recv().await {
@@ -3097,11 +3285,55 @@ impl MpfmApp {
                         app.transfer = None;
                         app.sync_menu_bar_snapshot(cx);
                         if resp.success {
-                            Self::notify_success(
-                                Strings(app.lang).pick("批量 ZIP 下载完成", "Batch ZIP downloaded"),
-                                window,
-                                cx,
-                            );
+                            if let Some(summary) = resp.data {
+                                if summary.is_full_success() {
+                                    let msg = if app.lang == Lang::Zh {
+                                        format!("批量 ZIP 下载完成（共 {} 个文件）", summary.succeeded)
+                                    } else {
+                                        format!(
+                                            "Batch ZIP downloaded ({} files)",
+                                            summary.succeeded
+                                        )
+                                    };
+                                    Self::notify_success(msg, window, cx);
+                                } else {
+                                    let preview = summary
+                                        .failed_paths
+                                        .iter()
+                                        .take(3)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join("、");
+                                    let suffix = if summary.failed_paths.len() > 3 {
+                                        if app.lang == Lang::Zh {
+                                            " 等"
+                                        } else {
+                                            " ..."
+                                        }
+                                    } else {
+                                        ""
+                                    };
+                                    let msg = if app.lang == Lang::Zh {
+                                        format!(
+                                            "批量 ZIP 部分完成：成功 {}，失败 {}（{}{suffix}）",
+                                            summary.succeeded, summary.failed, preview
+                                        )
+                                    } else {
+                                        format!(
+                                            "Batch ZIP partial: {} succeeded, {} failed ({}{suffix})",
+                                            summary.succeeded, summary.failed, preview
+                                        )
+                                    };
+                                    Self::notify_warning(msg, window, cx);
+                                }
+                            } else {
+                                Self::notify_success(
+                                    Strings(app.lang)
+                                        .pick("批量 ZIP 下载完成", "Batch ZIP downloaded"),
+                                    window,
+                                    cx,
+                                );
+                            }
                         } else if let Some(err) = resp.error {
                             Self::notify_error(err, window, cx);
                         }

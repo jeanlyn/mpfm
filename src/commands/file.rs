@@ -6,13 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use log::{debug, warn};
 use opendal::Operator;
 
-use crate::core::file::{copy_remote_file_between_operators, FileManager};
+use crate::core::file::{copy_remote_file_between_operators, BatchDownloadResult, FileManager};
 use crate::core::{Error, Result};
 use crate::protocols::create_protocol;
 use async_channel::Sender;
 use serde::Serialize;
 
-use super::cache;
+use super::cache::{self, FileSortField, SortDirection};
 use super::types::{ApiResponse, FileInfo, PaginatedFileList};
 use super::utils::get_connection_config;
 
@@ -28,28 +28,26 @@ pub enum DirectoryStreamUpdate {
     Error(String),
 }
 
-/// 同步尝试从内存缓存中直接读取已完成的目录分页（S3 / FTP 等无需额外 stat 的连接可 0ms 命中）。
+/// 同步尝试从内存缓存中直接读取已完成的目录分页。
+///
+/// 仅当缓存已完成、元数据完整，且目标排序索引已就绪（或为默认 `(Name, Asc)`）时才在 UI 线程同步 O(page_size) 切片返回；
+/// 首次切换到非默认排序或本地 `fs` 尚未补齐元数据时返回 `None`，交给后台线程处理，避免阻塞 UI。
 pub fn try_get_cached_directory_page(
     connection_id: &str,
     path: &str,
     page: usize,
     page_size: usize,
+    sort_field: FileSortField,
+    sort_direction: SortDirection,
 ) -> Option<(Vec<FileInfo>, usize, bool)> {
-    let (protocol_type, _) = get_connection_config(connection_id).ok()?;
-    // 本地 fs 可能需要按页补齐 stat 元数据，交给异步路径处理
-    if protocol_type == "fs" {
-        return None;
-    }
-    let cached = cache::get_cached_directory(connection_id, path)?;
-    if !cached.complete {
-        return None;
-    }
-    let total = cached.entries.len();
-    let files = if total <= 100 && page == 0 {
-        cached.entries.as_ref().clone()
-    } else {
-        cache::slice_page(&cached.entries, page, page_size)
-    };
+    let (files, total) = cache::try_slice_cached_sorted_page(
+        connection_id,
+        path,
+        sort_field,
+        sort_direction,
+        page,
+        page_size,
+    )?;
     Some((files, total, true))
 }
 
@@ -67,12 +65,16 @@ pub fn invalidate_connection_cache(connection_id: &str) {
 ///
 /// - `force_refresh = true` 时强制清除当前目录缓存重新拉取；
 /// - 收到首批数据（1 次 S3 `ListObjectsV2` 请求内）即立刻推送首屏快照；
-/// - 完整拉取结束后写入目录缓存，后续翻页、搜索、前进/后退均可 0ms 命中。
+/// - 完整拉取结束后写入目录缓存，并在后台构建/复用排序索引；
+/// - 本地 `fs` 等列表不含大小/时间的后端：按名称浏览时仅补齐当前页元数据，按大小/时间排序时先补齐候选项元数据再排序分页。
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_directory_page(
     connection_id: String,
     path: String,
     page: usize,
     page_size: usize,
+    sort_field: FileSortField,
+    sort_direction: SortDirection,
     force_refresh: bool,
     cancel_flag: Arc<AtomicBool>,
     tx: Sender<DirectoryStreamUpdate>,
@@ -98,24 +100,85 @@ pub async fn stream_directory_page(
         }
     };
 
-    let is_fs = protocol_type == "fs";
     let file_manager = FileManager::new(operator);
+    stream_directory_page_with_manager(
+        file_manager,
+        connection_id,
+        path,
+        page,
+        page_size,
+        sort_field,
+        sort_direction,
+        force_refresh,
+        cancel_flag,
+        tx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_directory_page_with_manager(
+    file_manager: FileManager,
+    connection_id: String,
+    path: String,
+    page: usize,
+    page_size: usize,
+    sort_field: FileSortField,
+    sort_direction: SortDirection,
+    force_refresh: bool,
+    cancel_flag: Arc<AtomicBool>,
+    tx: Sender<DirectoryStreamUpdate>,
+) {
+    let list_has_full_meta = file_manager.list_provides_full_metadata();
 
     if force_refresh {
         cache::invalidate_directory(&connection_id, &path);
-    } else if let Some(cached) = cache::get_cached_directory(&connection_id, &path) {
+    } else if let Some(mut cached) = cache::get_cached_directory(&connection_id, &path) {
         if cached.complete {
             let total = cached.entries.len();
-            let raw_files = if total <= 100 && page == 0 {
-                cached.entries.as_ref().clone()
+            if !cached.metadata_complete && (sort_field.needs_metadata() || total <= 100) {
+                let mut enriched =
+                    enrich_cmd_file_infos(&file_manager, cached.entries.as_ref().clone()).await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                cache::sort_file_infos(&mut enriched);
+                cached = cache::put_cached_directory_with_metadata(
+                    &connection_id,
+                    &path,
+                    Arc::new(enriched),
+                    true,
+                    true,
+                );
+            }
+
+            let indices = cache::get_or_build_sorted_indices(
+                &connection_id,
+                &path,
+                &cached.entries,
+                &cached.name_lower,
+                sort_field,
+                sort_direction,
+            );
+            let (eff_page, eff_size) = if total <= 100 && page == 0 {
+                (0, total.max(1))
             } else {
-                cache::slice_page(&cached.entries, page, page_size)
+                (page, page_size)
             };
-            let files = if is_fs {
+            let raw_files = cache::slice_by_indices(
+                &cached.entries,
+                indices.as_deref().map(Vec::as_slice),
+                eff_page,
+                eff_size,
+            );
+            let files = if !cached.metadata_complete {
                 enrich_cmd_file_infos(&file_manager, raw_files).await
             } else {
                 raw_files
             };
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx
                 .send(DirectoryStreamUpdate::Snapshot {
                     files,
@@ -134,6 +197,7 @@ pub async fn stream_directory_page(
     let cid_batch = connection_id.clone();
     let path_batch = path.clone();
     let mut emitted_first_page = false;
+    let defer_preview_until_enriched = !list_has_full_meta && sort_field.needs_metadata();
 
     let stream_res = file_manager
         .list_stream_batches(
@@ -145,18 +209,37 @@ pub async fn stream_directory_page(
                     return true;
                 }
                 let total = raw.len();
+                // 本地 fs 按大小/时间排序时，先等全量补齐元数据再展示排序结果，避免先展示错误的顺序
+                if defer_preview_until_enriched {
+                    return tx_batch
+                        .try_send(DirectoryStreamUpdate::Snapshot {
+                            files: Vec::new(),
+                            total,
+                            complete: false,
+                            from_cache: false,
+                        })
+                        .is_ok();
+                }
+
                 // 仅在首次推送或尚未覆盖请求页时做切片并推送文件列表，避免大目录后台扫描时反复全量排序
                 if !emitted_first_page {
                     emitted_first_page = true;
                     let mut sorted_first: Vec<FileInfo> =
                         raw.iter().cloned().map(Into::into).collect();
                     cache::sort_file_infos(&mut sorted_first);
-                    let page_files = cache::slice_page(&sorted_first, page, page_size);
-                    cache::put_cached_directory(
+                    let page_files = cache::sort_and_slice_page(
+                        &sorted_first,
+                        sort_field,
+                        sort_direction,
+                        page,
+                        page_size,
+                    );
+                    cache::put_cached_directory_with_metadata(
                         &cid_batch,
                         &path_batch,
                         Arc::new(sorted_first),
                         false,
+                        list_has_full_meta,
                     );
                     return tx_batch
                         .try_send(DirectoryStreamUpdate::Snapshot {
@@ -187,21 +270,52 @@ pub async fn stream_directory_page(
                 return;
             }
             let mut all_files: Vec<FileInfo> = all_raw.into_iter().map(Into::into).collect();
-            cache::sort_file_infos(&mut all_files);
             let total = all_files.len();
-            let shared = Arc::new(all_files);
-            cache::put_cached_directory(&connection_id, &path, shared.clone(), true);
+            let should_enrich_all =
+                !list_has_full_meta && (total <= 100 || sort_field.needs_metadata());
+            if should_enrich_all {
+                all_files = enrich_cmd_file_infos(&file_manager, all_files).await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            let metadata_complete = list_has_full_meta || should_enrich_all;
+            cache::sort_file_infos(&mut all_files);
+            let cached = cache::put_cached_directory_with_metadata(
+                &connection_id,
+                &path,
+                Arc::new(all_files),
+                true,
+                metadata_complete,
+            );
 
-            let raw_page = if total <= 100 && page == 0 {
-                shared.as_ref().clone()
+            let indices = cache::get_or_build_sorted_indices(
+                &connection_id,
+                &path,
+                &cached.entries,
+                &cached.name_lower,
+                sort_field,
+                sort_direction,
+            );
+            let (eff_page, eff_size) = if total <= 100 && page == 0 {
+                (0, total.max(1))
             } else {
-                cache::slice_page(&shared, page, page_size)
+                (page, page_size)
             };
-            let files = if is_fs {
+            let raw_page = cache::slice_by_indices(
+                &cached.entries,
+                indices.as_deref().map(Vec::as_slice),
+                eff_page,
+                eff_size,
+            );
+            let files = if !metadata_complete {
                 enrich_cmd_file_infos(&file_manager, raw_page).await
             } else {
                 raw_page
             };
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx
                 .send(DirectoryStreamUpdate::Snapshot {
                     files,
@@ -578,14 +692,24 @@ pub async fn list_files(connection_id: String, path: String) -> ApiResponse<Vec<
             match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
+                    let list_has_full_meta = file_manager.list_provides_full_metadata();
                     if let Some(cached) = cache::get_cached_directory(&connection_id, &path) {
                         if cached.complete {
-                            let files = if protocol_type == "fs" {
-                                enrich_cmd_file_infos(
+                            let files = if !cached.metadata_complete {
+                                let mut enriched = enrich_cmd_file_infos(
                                     &file_manager,
                                     cached.entries.as_ref().clone(),
                                 )
-                                .await
+                                .await;
+                                cache::sort_file_infos(&mut enriched);
+                                cache::put_cached_directory_with_metadata(
+                                    &connection_id,
+                                    &path,
+                                    Arc::new(enriched.clone()),
+                                    true,
+                                    true,
+                                );
+                                enriched
                             } else {
                                 cached.entries.as_ref().clone()
                             };
@@ -595,13 +719,14 @@ pub async fn list_files(connection_id: String, path: String) -> ApiResponse<Vec<
                     match file_manager.list(&path).await {
                         Ok(entries) => {
                             let mut files =
-                                entries_to_file_info(&file_manager, entries, protocol_type == "fs")
+                                entries_to_file_info(&file_manager, entries, !list_has_full_meta)
                                     .await;
                             cache::sort_file_infos(&mut files);
-                            cache::put_cached_directory(
+                            cache::put_cached_directory_with_metadata(
                                 &connection_id,
                                 &path,
                                 Arc::new(files.clone()),
+                                true,
                                 true,
                             );
                             ApiResponse::success(files)
@@ -627,11 +752,12 @@ pub async fn list_files_paginated(
             match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
+                    let list_has_full_meta = file_manager.list_provides_full_metadata();
                     if let Some(cached) = cache::get_cached_directory(&connection_id, &path) {
                         if cached.complete {
                             let total = cached.entries.len();
                             let raw_files = cache::slice_page(&cached.entries, page, page_size);
-                            let files = if protocol_type == "fs" {
+                            let files = if !cached.metadata_complete {
                                 enrich_cmd_file_infos(&file_manager, raw_files).await
                             } else {
                                 raw_files
@@ -648,20 +774,23 @@ pub async fn list_files_paginated(
 
                     match file_manager.list(&path).await {
                         Ok(entries) => {
-                            let mut all_files: Vec<FileInfo> =
-                                entries.into_iter().map(Into::into).collect();
+                            let mut all_files: Vec<FileInfo> = entries
+                                .iter()
+                                .map(|entry| file_manager.entry_to_file_info(entry).into())
+                                .collect();
                             cache::sort_file_infos(&mut all_files);
                             let total = all_files.len();
                             let shared = Arc::new(all_files);
-                            cache::put_cached_directory(
+                            cache::put_cached_directory_with_metadata(
                                 &connection_id,
                                 &path,
                                 shared.clone(),
                                 true,
+                                list_has_full_meta,
                             );
 
                             let raw_files = cache::slice_page(&shared, page, page_size);
-                            let files = if protocol_type == "fs" {
+                            let files = if !list_has_full_meta {
                                 enrich_cmd_file_infos(&file_manager, raw_files).await
                             } else {
                                 raw_files
@@ -1234,6 +1363,120 @@ mod tests {
 
         assert!(error.contains("本地文件系统连接不支持生成 curl 命令"));
     }
+
+    #[tokio::test]
+    async fn local_fs_102_files_size_desc_puts_largest_first_in_list_and_search() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        for i in 0..101 {
+            let p = dir.path().join(format!("item_{i:03}.dat"));
+            std::fs::write(p, vec![b'a'; 10 + i]).unwrap();
+        }
+        // 排在字母序最后、但体积最大的文件
+        std::fs::write(dir.path().join("z_item_biggest.dat"), vec![b'z'; 8192]).unwrap();
+
+        let builder = opendal::services::Fs::default().root(dir.path().to_str().unwrap());
+        let operator = opendal::Operator::new(builder).unwrap().finish();
+        let cid = "test-fs-102-size-sort";
+        super::cache::invalidate_connection(cid);
+
+        // 1. 先按默认名称浏览第 0 页（50 项）：验证真实非零大小，且缓存此时未全量 stat
+        let (tx1, rx1) = async_channel::unbounded();
+        super::stream_directory_page_with_manager(
+            super::FileManager::new(operator.clone()),
+            cid.to_string(),
+            "/".to_string(),
+            0,
+            50,
+            super::FileSortField::Name,
+            super::SortDirection::Asc,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            tx1,
+        )
+        .await;
+        let mut final_name_page = Vec::new();
+        while let Ok(upd) = rx1.try_recv() {
+            if let super::DirectoryStreamUpdate::Snapshot {
+                files, complete, ..
+            } = upd
+            {
+                if complete {
+                    final_name_page = files;
+                }
+            }
+        }
+        assert_eq!(final_name_page.len(), 50);
+        assert_eq!(final_name_page[0].name, "item_000.dat");
+        assert_eq!(final_name_page[0].size, Some(10));
+        assert!(final_name_page[0].modified.is_some());
+
+        // 2. 在缓存尚未全量 stat 的状态下搜索 ".dat" 并按大小降序：最大文件必须排第 1
+        let search_resp = super::search_files_sorted_with_manager(
+            &super::FileManager::new(operator.clone()),
+            cid,
+            "/",
+            "item_",
+            0,
+            50,
+            super::FileSortField::Size,
+            super::SortDirection::Desc,
+        )
+        .await;
+        assert!(search_resp.success);
+        let search_data = search_resp.data.unwrap();
+        assert_eq!(search_data.total, 102);
+        assert_eq!(search_data.files[0].name, "z_item_biggest.dat");
+        assert_eq!(search_data.files[0].size, Some(8192));
+
+        // 3. 切到按大小降序浏览目录第 0 页（50 项）：最大文件必须排第 1，且后续 UI 同步快路径可命中
+        let (tx2, rx2) = async_channel::unbounded();
+        super::stream_directory_page_with_manager(
+            super::FileManager::new(operator),
+            cid.to_string(),
+            "/".to_string(),
+            0,
+            50,
+            super::FileSortField::Size,
+            super::SortDirection::Desc,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+        )
+        .await;
+        let mut final_size_page = Vec::new();
+        while let Ok(upd) = rx2.try_recv() {
+            if let super::DirectoryStreamUpdate::Snapshot {
+                files, complete, ..
+            } = upd
+            {
+                if complete {
+                    final_size_page = files;
+                }
+            }
+        }
+        assert_eq!(final_size_page.len(), 50);
+        assert_eq!(final_size_page[0].name, "z_item_biggest.dat");
+        assert_eq!(final_size_page[0].size, Some(8192));
+
+        // 4. 索引已构建且元数据完整，UI 同步快路径应可直接命中第 1 页
+        let (page1, total1, complete1) = super::try_get_cached_directory_page(
+            cid,
+            "/",
+            1,
+            50,
+            super::FileSortField::Size,
+            super::SortDirection::Desc,
+        )
+        .expect("enriched + sorted fs directory should hit sync cache fast path");
+        assert!(complete1);
+        assert_eq!(total1, 102);
+        assert_eq!(page1.len(), 50);
+
+        super::cache::invalidate_connection(cid);
+    }
 }
 
 pub async fn search_files(
@@ -1243,76 +1486,145 @@ pub async fn search_files(
     page: usize,
     page_size: usize,
 ) -> ApiResponse<PaginatedFileList> {
+    search_files_sorted(
+        connection_id,
+        path,
+        query,
+        page,
+        page_size,
+        FileSortField::Name,
+        SortDirection::Asc,
+    )
+    .await
+}
+
+pub async fn search_files_sorted(
+    connection_id: String,
+    path: String,
+    query: String,
+    page: usize,
+    page_size: usize,
+    sort_field: FileSortField,
+    sort_direction: SortDirection,
+) -> ApiResponse<PaginatedFileList> {
     match get_connection_config(&connection_id) {
         Ok((protocol_type, config)) => {
             match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
-                    let entries = if let Some(cached) =
-                        cache::get_cached_directory(&connection_id, &path)
-                    {
-                        if cached.complete {
-                            cached.entries
-                        } else {
-                            match file_manager.list(&path).await {
-                                Ok(raw) => {
-                                    let mut all: Vec<FileInfo> =
-                                        raw.into_iter().map(Into::into).collect();
-                                    cache::sort_file_infos(&mut all);
-                                    let shared = Arc::new(all);
-                                    cache::put_cached_directory(
-                                        &connection_id,
-                                        &path,
-                                        shared.clone(),
-                                        true,
-                                    );
-                                    shared
-                                }
-                                Err(e) => {
-                                    return ApiResponse::error(format!("搜索文件失败: {}", e))
-                                }
-                            }
-                        }
-                    } else {
-                        match file_manager.list(&path).await {
-                            Ok(raw) => {
-                                let mut all: Vec<FileInfo> =
-                                    raw.into_iter().map(Into::into).collect();
-                                cache::sort_file_infos(&mut all);
-                                let shared = Arc::new(all);
-                                cache::put_cached_directory(
-                                    &connection_id,
-                                    &path,
-                                    shared.clone(),
-                                    true,
-                                );
-                                shared
-                            }
-                            Err(e) => return ApiResponse::error(format!("搜索文件失败: {}", e)),
-                        }
-                    };
-
-                    let (raw_files, total) =
-                        cache::search_slice_page(&entries, &query, page, page_size);
-                    let files = if protocol_type == "fs" {
-                        enrich_cmd_file_infos(&file_manager, raw_files).await
-                    } else {
-                        raw_files
-                    };
-
-                    ApiResponse::success(PaginatedFileList {
-                        files,
-                        total,
+                    search_files_sorted_with_manager(
+                        &file_manager,
+                        &connection_id,
+                        &path,
+                        &query,
                         page,
                         page_size,
-                        has_more: (page + 1) * page_size < total,
-                    })
+                        sort_field,
+                        sort_direction,
+                    )
+                    .await
                 }
                 Err(e) => ApiResponse::error(format!("创建操作符失败: {}", e)),
             }
         }
         Err(e) => ApiResponse::error(e),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_files_sorted_with_manager(
+    file_manager: &FileManager,
+    connection_id: &str,
+    path: &str,
+    query: &str,
+    page: usize,
+    page_size: usize,
+    sort_field: FileSortField,
+    sort_direction: SortDirection,
+) -> ApiResponse<PaginatedFileList> {
+    let list_has_full_meta = file_manager.list_provides_full_metadata();
+    let cached = if let Some(existing) = cache::get_cached_directory(connection_id, path) {
+        if existing.complete {
+            existing
+        } else {
+            match file_manager.list(path).await {
+                Ok(raw) => {
+                    let mut all: Vec<FileInfo> = raw
+                        .iter()
+                        .map(|entry| file_manager.entry_to_file_info(entry).into())
+                        .collect();
+                    cache::sort_file_infos(&mut all);
+                    cache::put_cached_directory_with_metadata(
+                        connection_id,
+                        path,
+                        Arc::new(all),
+                        true,
+                        list_has_full_meta,
+                    )
+                }
+                Err(e) => return ApiResponse::error(format!("搜索文件失败: {}", e)),
+            }
+        }
+    } else {
+        match file_manager.list(path).await {
+            Ok(raw) => {
+                let mut all: Vec<FileInfo> = raw
+                    .iter()
+                    .map(|entry| file_manager.entry_to_file_info(entry).into())
+                    .collect();
+                cache::sort_file_infos(&mut all);
+                cache::put_cached_directory_with_metadata(
+                    connection_id,
+                    path,
+                    Arc::new(all),
+                    true,
+                    list_has_full_meta,
+                )
+            }
+            Err(e) => return ApiResponse::error(format!("搜索文件失败: {}", e)),
+        }
+    };
+
+    let (files, total) = if cached.metadata_complete {
+        cache::search_sort_and_slice_page_with_lower(
+            &cached.entries,
+            &cached.name_lower,
+            query,
+            sort_field,
+            sort_direction,
+            page,
+            page_size,
+        )
+    } else if sort_field.needs_metadata() {
+        // 本地 FS 等元数据未补齐的后端：按大小/时间排序前先补齐全部匹配候选项的元数据，再排序分页
+        let matched = cache::search_matching_entries(&cached.entries, &cached.name_lower, query);
+        let total = matched.len();
+        let mut enriched = enrich_cmd_file_infos(file_manager, matched).await;
+        cache::sort_file_infos_by(&mut enriched, sort_field, sort_direction);
+        let page_items = cache::slice_page(&enriched, page, page_size);
+        (page_items, total)
+    } else {
+        // 按名称搜索时只补齐当前可见页的元数据
+        let (raw_files, total) = cache::search_sort_and_slice_page_with_lower(
+            &cached.entries,
+            &cached.name_lower,
+            query,
+            sort_field,
+            sort_direction,
+            page,
+            page_size,
+        );
+        let files = enrich_cmd_file_infos(file_manager, raw_files).await;
+        (files, total)
+    };
+
+    ApiResponse::success(PaginatedFileList {
+        files,
+        total,
+        page,
+        page_size,
+        has_more: (page + 1) * page_size < total,
+    })
 }
 
 async fn entries_to_file_info(
@@ -1328,7 +1640,10 @@ async fn entries_to_file_info(
             .map(Into::into)
             .collect()
     } else {
-        entries.into_iter().map(Into::into).collect()
+        entries
+            .iter()
+            .map(|entry| file_manager.entry_to_file_info(entry).into())
+            .collect()
     }
 }
 
@@ -1442,24 +1757,23 @@ pub async fn batch_download_files(
     connection_id: String,
     file_paths: Vec<String>,
     save_path: String,
-) -> ApiResponse<bool> {
+) -> ApiResponse<BatchDownloadResult> {
     match get_connection_config(&connection_id) {
-        Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
-            Ok(protocol) => match protocol.create_operator() {
+        Ok((protocol_type, config)) => {
+            match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
                     match file_manager
                         .batch_download_as_zip(&file_paths, &save_path)
                         .await
                     {
-                        Ok(_) => ApiResponse::success(true),
+                        Ok(summary) => ApiResponse::success(summary),
                         Err(e) => ApiResponse::error(format!("批量下载失败: {}", e)),
                     }
                 }
                 Err(e) => ApiResponse::error(format!("创建操作符失败: {}", e)),
-            },
-            Err(e) => ApiResponse::error(format!("创建协议失败: {}", e)),
-        },
+            }
+        }
         Err(e) => ApiResponse::error(e),
     }
 }

@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::commands::cache::{FileSortField, SortDirection};
 use crate::commands::editor::EditSessionResult;
 use crate::commands::types::{ConnectionInfo, FileInfo};
 
@@ -174,6 +175,8 @@ pub struct FileTabState {
     pub page: usize,
     pub page_size: usize,
     pub pagination_mode: PaginationMode,
+    pub sort_field: FileSortField,
+    pub sort_direction: SortDirection,
     pub search_query: String,
     pub is_searching: bool,
     pub selected_paths: HashSet<String>,
@@ -198,6 +201,8 @@ impl FileTabState {
             page: 0,
             page_size: 50,
             pagination_mode: PaginationMode::All,
+            sort_field: FileSortField::Name,
+            sort_direction: SortDirection::Asc,
             search_query: String::new(),
             is_searching: false,
             selected_paths: HashSet::new(),
