@@ -2787,9 +2787,10 @@ impl MpfmApp {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
         let title = Strings(self.lang).upload_file().to_string();
-        self.transfer = Some(TransferState::new(title, file_name));
-        self.sync_menu_bar_snapshot(cx);
-        cx.notify();
+        let task_id = self.enqueue_transfer(
+            TransferState::new(TransferKind::Upload, title, file_name),
+            cx,
+        );
 
         let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
         let lp_str = local_path.to_string_lossy().to_string();
@@ -2798,14 +2799,13 @@ impl MpfmApp {
             file::upload_file(Some(tx), cid_run, lp_str, remote_path, true).await
         });
 
-        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+        self.spawn_transfer_progress_loop(task_id.clone(), rx_prog, window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(resp) = rx_done.recv().await {
                 let _ = this.update_in(cx, |app, window, cx| {
-                    app.transfer = None;
-                    app.sync_menu_bar_snapshot(cx);
                     if resp.success {
+                        app.finish_transfer(&task_id, None, false, cx);
                         Self::notify_success(
                             Strings(app.lang).pick("文件上传成功", "File uploaded"),
                             window,
@@ -2813,7 +2813,25 @@ impl MpfmApp {
                         );
                         app.refresh_active_tab(window, cx);
                     } else if let Some(err) = resp.error {
-                        Self::notify_error(err, window, cx);
+                        let is_cancel =
+                            err.contains("已取消") || err.to_lowercase().contains("cancel");
+                        app.finish_transfer(
+                            &task_id,
+                            if is_cancel { None } else { Some(err.clone()) },
+                            is_cancel,
+                            cx,
+                        );
+                        if is_cancel {
+                            Self::notify_info(
+                                Strings(app.lang).pick("上传已取消", "Upload cancelled"),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            Self::notify_error(err, window, cx);
+                        }
+                    } else {
+                        app.finish_transfer(&task_id, None, false, cx);
                     }
                     cx.notify();
                 });
@@ -2941,12 +2959,10 @@ impl MpfmApp {
         }
 
         let title = Strings(self.lang).batch_upload().to_string();
-        let mut t = TransferState::new(title, to_upload[0].file_name.clone());
+        let mut t = TransferState::new(TransferKind::Upload, title, to_upload[0].file_name.clone());
         t.file_count = Some(to_upload.len());
         t.file_index = Some(0);
-        self.transfer = Some(t);
-        self.sync_menu_bar_snapshot(cx);
-        cx.notify();
+        let task_id = self.enqueue_transfer(t, cx);
 
         let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
         let cid = plan.connection_id.clone();
@@ -2986,13 +3002,11 @@ impl MpfmApp {
             (uploaded, failed, skipped, total_all)
         });
 
-        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+        self.spawn_transfer_progress_loop(task_id.clone(), rx_prog, window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             if let Ok((uploaded, failed, skipped, total)) = rx_done.recv().await {
                 let _ = this.update_in(cx, |app, window, cx| {
-                    app.transfer = None;
-                    app.sync_menu_bar_snapshot(cx);
                     let msg = match app.lang {
                         Lang::Zh => format!(
                             "批量上传完成：成功 {}，跳过 {}，失败 {}（共 {}）",
@@ -3003,6 +3017,8 @@ impl MpfmApp {
                             uploaded, skipped, failed, total
                         ),
                     };
+                    let err_opt = if failed > 0 { Some(msg.clone()) } else { None };
+                    app.finish_transfer(&task_id, err_opt, false, cx);
                     if failed == 0 {
                         Self::notify_success(msg, window, cx);
                     } else {
@@ -3054,9 +3070,10 @@ impl MpfmApp {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "folder".to_string());
         let title = Strings(self.lang).upload_folder().to_string();
-        self.transfer = Some(TransferState::new(title, dir_name));
-        self.sync_menu_bar_snapshot(cx);
-        cx.notify();
+        let task_id = self.enqueue_transfer(
+            TransferState::new(TransferKind::Upload, title, dir_name),
+            cx,
+        );
 
         let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
         let local_str = local_dir.to_string_lossy().to_string();
@@ -3064,14 +3081,13 @@ impl MpfmApp {
             file::upload_directory(Some(tx), connection_id, local_str, target_dir).await
         });
 
-        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+        self.spawn_transfer_progress_loop(task_id.clone(), rx_prog, window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(resp) = rx_done.recv().await {
                 let _ = this.update_in(cx, |app, window, cx| {
-                    app.transfer = None;
-                    app.sync_menu_bar_snapshot(cx);
                     if let Some(cnt) = resp.data {
+                        app.finish_transfer(&task_id, None, false, cx);
                         Self::notify_success(
                             match app.lang {
                                 Lang::Zh => format!("文件夹上传完成，共上传 {} 个文件", cnt),
@@ -3082,8 +3098,27 @@ impl MpfmApp {
                         );
                         app.refresh_active_tab(window, cx);
                     } else if let Some(err) = resp.error {
-                        Self::notify_error(err, window, cx);
+                        let is_cancel =
+                            err.contains("已取消") || err.to_lowercase().contains("cancel");
+                        app.finish_transfer(
+                            &task_id,
+                            if is_cancel { None } else { Some(err.clone()) },
+                            is_cancel,
+                            cx,
+                        );
+                        if is_cancel {
+                            Self::notify_info(
+                                Strings(app.lang)
+                                    .pick("文件夹上传已取消", "Folder upload cancelled"),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            Self::notify_error(err, window, cx);
+                        }
                         app.refresh_active_tab(window, cx);
+                    } else {
+                        app.finish_transfer(&task_id, None, false, cx);
                     }
                     cx.notify();
                 });
@@ -3134,8 +3169,66 @@ impl MpfmApp {
         }
     }
 
+    pub fn enqueue_transfer(&mut self, task: TransferState, cx: &mut Context<Self>) -> String {
+        let id = task.id.clone();
+        self.transfers.insert(0, task);
+        self.transfer_dock_open = true;
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+        id
+    }
+
+    pub fn finish_transfer(
+        &mut self,
+        task_id: &str,
+        error: Option<String>,
+        cancelled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == task_id) {
+            t.completed = true;
+            t.cancelled = cancelled || t.cancelled;
+            if let Some(err) = error {
+                t.error = Some(err);
+            } else if !t.cancelled && t.total > 0 {
+                t.transferred = t.total;
+            }
+        }
+        // 仅保留最近 20 条已完成记录，防止历史无限增长
+        let mut finished_seen = 0usize;
+        self.transfers.retain(|t| {
+            if t.is_active() {
+                true
+            } else {
+                finished_seen += 1;
+                finished_seen <= 20
+            }
+        });
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+    }
+
+    pub fn remove_transfer(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        self.transfers.retain(|t| t.id != task_id);
+        if self.transfers.is_empty() {
+            self.transfer_dock_open = false;
+        }
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+    }
+
+    pub fn clear_finished_transfers(&mut self, cx: &mut Context<Self>) {
+        self.transfers.retain(|t| t.is_active());
+        if self.transfers.is_empty() {
+            self.transfer_dock_open = false;
+        }
+        self.sync_menu_bar_snapshot(cx);
+        cx.notify();
+    }
+
     fn spawn_transfer_progress_loop(
         &self,
+        task_id: String,
         rx_prog: async_channel::Receiver<UploadProgressPayload>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3143,10 +3236,10 @@ impl MpfmApp {
         cx.spawn_in(window, async move |this, cx| {
             let mut last_tray_pct: Option<u8> = None;
             while let Ok(payload) = rx_prog.recv().await {
+                let tid = task_id.clone();
                 let _ = this.update_in(cx, |app, _window, cx| {
-                    if let Some(t) = app.transfer.as_mut() {
-                        t.transferred = payload.transferred;
-                        t.total = payload.total;
+                    if let Some(t) = app.transfers.iter_mut().find(|t| t.id == tid) {
+                        t.update_progress(payload.transferred, payload.total);
                         if !payload.file_name.is_empty() {
                             t.file_name = payload.file_name;
                         }
@@ -3184,8 +3277,18 @@ impl MpfmApp {
         .detach();
     }
 
-    pub fn cancel_active_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(upload_id) = self.transfer.as_ref().and_then(|t| t.upload_id.clone()) else {
+    pub fn cancel_transfer_by_id(
+        &mut self,
+        task_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(upload_id) = self
+            .transfers
+            .iter()
+            .find(|t| t.id == task_id && t.is_active())
+            .and_then(|t| t.upload_id.clone())
+        else {
             return;
         };
         let rx = spawn_tokio(async move { file::cancel_upload(upload_id).await });
@@ -3200,6 +3303,17 @@ impl MpfmApp {
             });
         })
         .detach();
+    }
+
+    pub fn cancel_active_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(task_id) = self
+            .transfers
+            .iter()
+            .find(|t| t.is_active() && t.upload_id.is_some())
+            .map(|t| t.id.clone())
+        {
+            self.cancel_transfer_by_id(&task_id, window, cx);
+        }
     }
 
     // ==================== Downloads & CLI/curl Commands ====================
@@ -3220,12 +3334,32 @@ impl MpfmApp {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(save_path))) = rx_save.await {
                 let save_str = save_path.to_string_lossy().to_string();
+                let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
+                let mut task_id_opt: Option<String> = None;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let title = Strings(app.lang).download().to_string();
+                    let task = TransferState::new(TransferKind::Download, title, file_name.clone())
+                        .with_local_path(save_path.clone());
+                    let tid = app.enqueue_transfer(task, cx);
+                    app.spawn_transfer_progress_loop(tid.clone(), rx_prog, window, cx);
+                    task_id_opt = Some(tid);
+                });
+                let Some(task_id) = task_id_opt else {
+                    return;
+                };
                 let rx_dl = spawn_tokio(async move {
-                    file::download_file(connection_id, remote_path, save_str).await
+                    file::download_file_with_progress(
+                        connection_id,
+                        remote_path,
+                        save_str,
+                        Some(tx),
+                    )
+                    .await
                 });
                 if let Ok(resp) = rx_dl.recv().await {
                     let _ = this.update_in(cx, |app, window, cx| {
                         if resp.success {
+                            app.finish_transfer(&task_id, None, false, cx);
                             Self::notify_success(
                                 match app.lang {
                                     Lang::Zh => format!("下载完成: {}", file_name),
@@ -3235,7 +3369,25 @@ impl MpfmApp {
                                 cx,
                             );
                         } else if let Some(err) = resp.error {
-                            Self::notify_error(err, window, cx);
+                            let is_cancel =
+                                err.contains("已取消") || err.to_lowercase().contains("cancel");
+                            app.finish_transfer(
+                                &task_id,
+                                if is_cancel { None } else { Some(err.clone()) },
+                                is_cancel,
+                                cx,
+                            );
+                            if is_cancel {
+                                Self::notify_info(
+                                    Strings(app.lang).pick("下载已取消", "Download cancelled"),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                Self::notify_error(err, window, cx);
+                            }
+                        } else {
+                            app.finish_transfer(&task_id, None, false, cx);
                         }
                     });
                 }
@@ -3267,14 +3419,19 @@ impl MpfmApp {
 
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(save_path))) = rx_save.await {
+                let mut task_id_opt: Option<String> = None;
                 let _ = this.update_in(cx, |app, _window, cx| {
-                    app.transfer = Some(TransferState::new(
+                    let task = TransferState::new(
+                        TransferKind::Download,
                         Strings(app.lang).batch_download(),
                         zip_name.clone(),
-                    ));
-                    app.sync_menu_bar_snapshot(cx);
-                    cx.notify();
+                    )
+                    .with_local_path(save_path.clone());
+                    task_id_opt = Some(app.enqueue_transfer(task, cx));
                 });
+                let Some(task_id) = task_id_opt else {
+                    return;
+                };
                 let save_str = save_path.to_string_lossy().to_string();
                 let rx_dl =
                     spawn_tokio(
@@ -3282,11 +3439,10 @@ impl MpfmApp {
                     );
                 if let Ok(resp) = rx_dl.recv().await {
                     let _ = this.update_in(cx, |app, window, cx| {
-                        app.transfer = None;
-                        app.sync_menu_bar_snapshot(cx);
                         if resp.success {
                             if let Some(summary) = resp.data {
                                 if summary.is_full_success() {
+                                    app.finish_transfer(&task_id, None, false, cx);
                                     let msg = if app.lang == Lang::Zh {
                                         format!("批量 ZIP 下载完成（共 {} 个文件）", summary.succeeded)
                                     } else {
@@ -3324,9 +3480,11 @@ impl MpfmApp {
                                             summary.succeeded, summary.failed, preview
                                         )
                                     };
+                                    app.finish_transfer(&task_id, Some(msg.clone()), false, cx);
                                     Self::notify_warning(msg, window, cx);
                                 }
                             } else {
+                                app.finish_transfer(&task_id, None, false, cx);
                                 Self::notify_success(
                                     Strings(app.lang)
                                         .pick("批量 ZIP 下载完成", "Batch ZIP downloaded"),
@@ -3335,7 +3493,10 @@ impl MpfmApp {
                                 );
                             }
                         } else if let Some(err) = resp.error {
+                            app.finish_transfer(&task_id, Some(err.clone()), false, cx);
                             Self::notify_error(err, window, cx);
+                        } else {
+                            app.finish_transfer(&task_id, None, false, cx);
                         }
                         cx.notify();
                     });
@@ -3510,12 +3671,14 @@ impl MpfmApp {
         cx: &mut Context<Self>,
     ) {
         self.select_or_open_connection(&target_connection_id, window, cx);
-        self.transfer = Some(TransferState::new(
-            Strings(self.lang).copy_to_connection(),
-            payload.file_name.clone(),
-        ));
-        self.sync_menu_bar_snapshot(cx);
-        cx.notify();
+        let task_id = self.enqueue_transfer(
+            TransferState::new(
+                TransferKind::Copy,
+                Strings(self.lang).copy_to_connection(),
+                payload.file_name.clone(),
+            ),
+            cx,
+        );
 
         let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
         let tid = target_connection_id.clone();
@@ -3531,13 +3694,11 @@ impl MpfmApp {
             .await
         });
 
-        self.spawn_transfer_progress_loop(rx_prog, window, cx);
+        self.spawn_transfer_progress_loop(task_id.clone(), rx_prog, window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(resp) = rx_done.recv().await {
                 let _ = this.update_in(cx, |app, window, cx| {
-                    app.transfer = None;
-                    app.sync_menu_bar_snapshot(cx);
                     if let Some(summary) = resp.data {
                         let msg = match app.lang {
                             Lang::Zh => format!(
@@ -3549,6 +3710,12 @@ impl MpfmApp {
                                 summary.copied, summary.failed, summary.total
                             ),
                         };
+                        let err_opt = if summary.failed > 0 {
+                            Some(msg.clone())
+                        } else {
+                            None
+                        };
+                        app.finish_transfer(&task_id, err_opt, false, cx);
                         if summary.failed == 0 {
                             Self::notify_success(msg, window, cx);
                         } else {
@@ -3569,7 +3736,10 @@ impl MpfmApp {
                             );
                         }
                     } else if let Some(err) = resp.error {
+                        app.finish_transfer(&task_id, Some(err.clone()), false, cx);
                         Self::notify_error(err, window, cx);
+                    } else {
+                        app.finish_transfer(&task_id, None, false, cx);
                     }
                     cx.notify();
                 });

@@ -38,7 +38,8 @@ pub struct MpfmApp {
     pub editor_settings: EditorSettingsV3,
     pub all_active_sessions: Vec<EditSessionResult>,
     pub active_mounts: Vec<ActiveMountInfo>,
-    pub transfer: Option<TransferState>,
+    pub transfers: Vec<TransferState>,
+    pub transfer_dock_open: bool,
     pub batch_conflict: Option<BatchConflictModalState>,
     pub edit_conflict: Option<EditConflictModalState>,
     pub preview: Option<PreviewModalState>,
@@ -229,7 +230,8 @@ impl MpfmApp {
             editor_settings: EditorSettingsV3::default(),
             all_active_sessions: Vec::new(),
             active_mounts: crate::commands::mount::list_active_mounts(),
-            transfer: None,
+            transfers: Vec::new(),
+            transfer_dock_open: false,
             batch_conflict: None,
             edit_conflict: None,
             preview: None,
@@ -506,13 +508,29 @@ impl MpfmApp {
     }
 
     pub fn sync_menu_bar_snapshot(&self, cx: &mut App) {
-        let (has_active_transfer, transfer_summary, transfer_percent) = match &self.transfer {
-            Some(t) if !t.completed => {
-                let pct = t.percent().round() as u8;
-                let summary = format!("{} · {} ({}%)", t.title, t.file_name, pct);
-                (true, Some(summary), Some(pct))
-            }
-            _ => (false, None, None),
+        let active_transfers: Vec<&TransferState> =
+            self.transfers.iter().filter(|t| t.is_active()).collect();
+        let (has_active_transfer, transfer_summary, transfer_percent) = if active_transfers
+            .is_empty()
+        {
+            (false, None, None)
+        } else if active_transfers.len() == 1 {
+            let t = active_transfers[0];
+            let pct = t.percent().round() as u8;
+            let summary = format!("{} · {} ({}%)", t.title, t.file_name, pct);
+            (true, Some(summary), Some(pct))
+        } else {
+            let avg_pct = (active_transfers
+                .iter()
+                .map(|t| t.percent() as f64)
+                .sum::<f64>()
+                / active_transfers.len() as f64)
+                .round() as u8;
+            let summary = match self.lang {
+                Lang::Zh => format!("{} 个传输任务进行中 ({}%)", active_transfers.len(), avg_pct),
+                Lang::En => format!("{} active transfers ({}%)", active_transfers.len(), avg_pct),
+            };
+            (true, Some(summary), Some(avg_pct))
         };
 
         cx.set_global(MenuBarSnapshot {
@@ -626,10 +644,39 @@ impl MpfmApp {
             (label, color)
         });
 
-        let transfer_badge = self.transfer.as_ref().filter(|t| !t.completed).map(|t| {
-            let pct = t.percent().round() as u32;
-            format!("{} · {}%", t.file_name, pct)
-        });
+        let active_transfers: Vec<&TransferState> =
+            self.transfers.iter().filter(|t| t.is_active()).collect();
+        let transfer_pill: Option<(String, bool)> = if !active_transfers.is_empty() {
+            let label = if active_transfers.len() == 1 {
+                let t = active_transfers[0];
+                let pct = t.percent().round() as u32;
+                if let Some(spd) = t.speed_bytes_per_sec() {
+                    format!("{}% · {}/s", pct, format_bytes(spd))
+                } else {
+                    format!("{} · {}%", t.file_name, pct)
+                }
+            } else {
+                let avg_pct = (active_transfers
+                    .iter()
+                    .map(|t| t.percent() as f64)
+                    .sum::<f64>()
+                    / active_transfers.len() as f64)
+                    .round() as u32;
+                match self.lang {
+                    Lang::Zh => format!("{} 传输中 · {}%", active_transfers.len(), avg_pct),
+                    Lang::En => format!("{} active · {}%", active_transfers.len(), avg_pct),
+                }
+            };
+            Some((label, true))
+        } else if !self.transfers.is_empty() {
+            let label = match self.lang {
+                Lang::Zh => format!("传输 ({})", self.transfers.len()),
+                Lang::En => format!("Transfers ({})", self.transfers.len()),
+            };
+            Some((label, false))
+        } else {
+            None
+        };
 
         let is_dark = theme.is_dark();
         let sidebar_collapsed = self.settings.sidebar_collapsed;
@@ -877,18 +924,41 @@ impl MpfmApp {
                                     })),
                             )
                         })
-                        .when_some(transfer_badge, |el, text| {
+                        .when_some(transfer_pill, |el, (text, is_active)| {
+                            let pill_color = if is_active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            };
+                            let icon_name = if is_active {
+                                match self
+                                    .transfers
+                                    .iter()
+                                    .find(|t| t.is_active())
+                                    .map(|t| t.kind)
+                                {
+                                    Some(TransferKind::Download) => "download",
+                                    Some(TransferKind::Copy) => "copy",
+                                    _ => "upload",
+                                }
+                            } else {
+                                "circle-check"
+                            };
                             el.child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
+                                Button::new("titlebar-transfers-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(lucide(icon_name).text_color(pill_color))
+                                    .label(text)
+                                    .tooltip(s.pick("展开 / 收起传输队列", "Toggle Transfer Queue"))
+                                    .bg(pill_color.opacity(0.14))
+                                    .text_color(pill_color)
                                     .rounded_full()
-                                    .bg(theme.primary.opacity(0.14))
-                                    .text_color(theme.primary)
-                                    .text_xs()
-                                    .max_w(px(160.0))
-                                    .truncate()
-                                    .child(text),
+                                    .max_w(px(200.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transfer_dock_open = !this.transfer_dock_open;
+                                        cx.notify();
+                                    })),
                             )
                         })
                         .when_some(update_badge, |el, text| {
@@ -1624,144 +1694,344 @@ impl MpfmApp {
             )
     }
 
-    fn render_transfer_overlay(
-        &self,
-        transfer: &TransferState,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
+    /// 非阻塞右下角传输队列浮层：允许在多文件/大文件传输期间继续自由浏览目录、切换标签页与发起新任务
+    fn render_transfer_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         let s = Strings(self.lang);
-        let pct = transfer.percent();
-        let can_cancel = !transfer.completed && transfer.upload_id.is_some();
+        let tasks = self.transfers.clone();
+        let active_count = tasks.iter().filter(|t| t.is_active()).count();
+        let finished_count = tasks.len().saturating_sub(active_count);
 
-        let progress_detail = if transfer.total > 0 {
-            let mut text = format!(
-                "{} / {} ({:.0}%)",
-                format_bytes(transfer.transferred),
-                format_bytes(transfer.total),
-                pct
-            );
-            if let Some(speed) = transfer.speed_bytes_per_sec() {
-                text.push_str(&format!(" · {}/s", format_bytes(speed)));
+        let header_title = if active_count > 0 {
+            match self.lang {
+                Lang::Zh => format!("传输队列（{} 进行中）", active_count),
+                Lang::En => format!("Transfers ({} active)", active_count),
             }
-            text
-        } else if let (Some(idx), Some(count)) = (transfer.file_index, transfer.file_count) {
-            format!("{} / {}", idx + 1, count)
         } else {
-            format!("{:.0}%", pct)
+            match self.lang {
+                Lang::Zh => format!("传输记录（{}）", tasks.len()),
+                Lang::En => format!("Transfers ({})", tasks.len()),
+            }
         };
 
         div()
+            .id("transfer-dock-card")
             .absolute()
-            .inset_0()
-            .bg(black().opacity(0.4))
+            .bottom(px(16.0))
+            .right(px(16.0))
+            .w(px(400.0))
+            .max_h(px(420.0))
+            .rounded_xl()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_2xl()
+            .overflow_hidden()
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
             .child(
                 div()
-                    .w(px(450.0))
-                    .p_5()
-                    .rounded_xl()
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_2xl()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.75))
                     .flex()
-                    .flex_col()
-                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap_2()
+                            .child(
+                                lucide(if active_count > 0 {
+                                    "upload"
+                                } else {
+                                    "circle-check"
+                                })
+                                .xsmall()
+                                .text_color(if active_count > 0 {
+                                    theme.primary
+                                } else {
+                                    theme.success
+                                }),
+                            )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(transfer.title.clone()),
-                            )
-                            .when_some(transfer.file_count, |el, count| {
-                                let idx = transfer.file_index.map(|i| i + 1).unwrap_or(count);
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(theme.muted)
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("{}/{}", idx.min(count), count)),
-                                )
-                            }),
+                                    .child(header_title),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(transfer.file_name.clone()),
-                    )
-                    .child(Progress::new("transfer-progress-bar").value(pct))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(progress_detail)
-                            .child(if transfer.cancelled {
-                                s.pick("已取消", "Cancelled").to_string()
-                            } else if transfer.completed {
-                                s.pick("已完成", "Completed").to_string()
-                            } else {
-                                s.pick("传输中...", "Transferring...").to_string()
-                            }),
-                    )
-                    .when_some(transfer.error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .p_2()
-                                .rounded_lg()
-                                .bg(theme.danger.opacity(0.12))
-                                .text_color(theme.danger)
-                                .text_xs()
-                                .child(err),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .mt_1()
-                            .when(can_cancel, |el| {
+                            .gap_1()
+                            .when(finished_count > 0, |el| {
                                 el.child(
-                                    Button::new("cancel-transfer-btn")
-                                        .danger()
-                                        .small()
-                                        .label(s.pick("取消传输", "Cancel Transfer"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.cancel_active_transfer(window, cx);
+                                    Button::new("transfer-clear-done")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(s.pick("清除已完成", "Clear Done"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_finished_transfers(cx);
                                         })),
                                 )
                             })
-                            .when(transfer.completed, |el| {
-                                el.child(
-                                    Button::new("close-transfer-btn")
-                                        .primary()
-                                        .small()
-                                        .label(s.close())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.transfer = None;
-                                            this.sync_menu_bar_snapshot(cx);
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .child(
+                                Button::new("transfer-dock-minimize")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(lucide("chevron-down"))
+                                    .tooltip(s.pick("收起到顶部栏", "Minimize to Title Bar"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transfer_dock_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
+            )
+            .child(
+                div()
+                    .id("transfer-dock-scroll")
+                    .flex_1()
+                    .max_h(px(360.0))
+                    .overflow_y_scrollbar()
+                    .child(div().flex().flex_col().p_2().gap_2().children(
+                        tasks.into_iter().enumerate().map(|(idx, task)| {
+                            let pct = task.percent();
+                            let is_active = task.is_active();
+                            let can_cancel = is_active && task.upload_id.is_some();
+                            let can_reveal = task.completed
+                                && !task.cancelled
+                                && task.error.is_none()
+                                && task.local_path.is_some();
+
+                            let icon_name = match task.kind {
+                                TransferKind::Upload => "upload",
+                                TransferKind::Download => "download",
+                                TransferKind::Copy => "copy",
+                            };
+                            let icon_color = if task.error.is_some() {
+                                theme.danger
+                            } else if task.cancelled {
+                                theme.muted_foreground
+                            } else if task.completed {
+                                theme.success
+                            } else {
+                                theme.primary
+                            };
+
+                            let mut detail = if task.total > 0 {
+                                format!(
+                                    "{} / {} ({:.0}%)",
+                                    format_bytes(task.transferred),
+                                    format_bytes(task.total),
+                                    pct
+                                )
+                            } else if let (Some(fi), Some(fc)) = (task.file_index, task.file_count)
+                            {
+                                format!("{} / {}", (fi + 1).min(fc), fc)
+                            } else if is_active {
+                                s.pick("准备中...", "Preparing...").to_string()
+                            } else {
+                                format!("{:.0}%", pct)
+                            };
+
+                            if is_active {
+                                if let Some(speed) = task.speed_bytes_per_sec() {
+                                    detail.push_str(&format!(" · {}/s", format_bytes(speed)));
+                                }
+                                if let Some(eta) = task.eta_seconds() {
+                                    detail.push_str(&format!(
+                                        " · {} {}",
+                                        s.pick("剩余", "ETA"),
+                                        format_eta(eta)
+                                    ));
+                                }
+                            }
+
+                            let status_text = if task.cancelled {
+                                s.pick("已取消", "Cancelled").to_string()
+                            } else if task.error.is_some() {
+                                s.pick("失败", "Failed").to_string()
+                            } else if task.completed {
+                                s.pick("已完成", "Done").to_string()
+                            } else {
+                                task.title.clone()
+                            };
+
+                            let task_id_cancel = task.id.clone();
+                            let task_id_dismiss = task.id.clone();
+                            let local_path_reveal = task.local_path.clone();
+
+                            div()
+                                .p_2()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(theme.border.opacity(0.75))
+                                .bg(theme.background.opacity(0.65))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    lucide(icon_name)
+                                                        .xsmall()
+                                                        .text_color(icon_color)
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(task.file_name.clone()),
+                                                )
+                                                .when_some(task.file_count, |el, count| {
+                                                    let cur = task
+                                                        .file_index
+                                                        .map(|i| i + 1)
+                                                        .unwrap_or(count);
+                                                    el.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(theme.muted)
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.muted_foreground)
+                                                            .flex_shrink_0()
+                                                            .child(format!(
+                                                                "{}/{}",
+                                                                cur.min(count),
+                                                                count
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .flex_shrink_0()
+                                                .when(can_cancel, |el| {
+                                                    el.child(
+                                                        Button::new(("tr-cancel", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(
+                                                                lucide("x")
+                                                                    .text_color(theme.danger),
+                                                            )
+                                                            .tooltip(s.pick(
+                                                                "取消传输",
+                                                                "Cancel Transfer",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.cancel_transfer_by_id(
+                                                                        &task_id_cancel,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(can_reveal, |el| {
+                                                    let path = local_path_reveal.clone();
+                                                    el.child(
+                                                        Button::new(("tr-reveal", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(lucide("folder-open"))
+                                                            .tooltip(s.pick(
+                                                                "在 Finder / 文件管理器中显示",
+                                                                "Reveal in Finder / File Manager",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    if let Some(p) = &path {
+                                                                        cx.reveal_path(p);
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(!is_active, |el| {
+                                                    el.child(
+                                                        Button::new(("tr-dismiss", idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(lucide("x"))
+                                                            .tooltip(s.pick("移除", "Dismiss"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.remove_transfer(
+                                                                        &task_id_dismiss,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(Progress::new(("transfer-prog", idx)).value(pct))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(div().truncate().child(detail))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(if task.error.is_some() {
+                                                    theme.danger
+                                                } else if task.completed && !task.cancelled {
+                                                    theme.success
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .child(status_text),
+                                        ),
+                                )
+                                .when_some(task.error.clone(), |el, err| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(theme.danger.opacity(0.12))
+                                            .text_color(theme.danger)
+                                            .text_size(px(11.0))
+                                            .child(err),
+                                    )
+                                })
+                        }),
+                    )),
             )
     }
 
@@ -2191,7 +2461,7 @@ fn palette_action_row(
 impl Render for MpfmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let transfer = self.transfer.clone();
+        let show_transfer_dock = self.transfer_dock_open && !self.transfers.is_empty();
         let batch_conflict = self.batch_conflict.clone();
         let edit_conflict = self.edit_conflict.clone();
         let preview = self.preview.clone();
@@ -2252,8 +2522,8 @@ impl Render for MpfmApp {
             .when_some(edit_conflict, |el, conflict| {
                 el.child(self.render_edit_conflict_overlay(&conflict, cx))
             })
-            .when_some(transfer, |el, t| {
-                el.child(self.render_transfer_overlay(&t, cx))
+            .when(show_transfer_dock, |el| {
+                el.child(self.render_transfer_dock(cx))
             })
             .when(update_modal_open, |el| {
                 el.child(self.render_update_overlay(cx))

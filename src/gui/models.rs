@@ -322,17 +322,31 @@ pub fn parent_remote_path(path: &str) -> String {
     }
 }
 
-/// 活跃传输任务状态（用于进度条与 macOS 菜单栏状态显示）
+/// 传输方向类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    Upload,
+    Download,
+    Copy,
+}
+
+/// 活跃或历史传输任务状态（用于非阻塞传输队列与 macOS 菜单栏状态显示）
 #[derive(Debug, Clone)]
 pub struct TransferState {
+    pub id: String,
+    pub kind: TransferKind,
     pub title: String,
     pub upload_id: Option<String>,
     pub file_name: String,
+    pub local_path: Option<PathBuf>,
     pub transferred: u64,
     pub total: u64,
     pub file_index: Option<usize>,
     pub file_count: Option<usize>,
     pub started_at: Instant,
+    pub last_sample_at: Instant,
+    pub last_sample_bytes: u64,
+    pub ewma_bytes_per_sec: f64,
     pub completed: bool,
     pub cancelled: bool,
     pub error: Option<String>,
@@ -341,22 +355,70 @@ pub struct TransferState {
 }
 
 impl TransferState {
-    pub fn new(title: impl Into<String>, file_name: impl Into<String>) -> Self {
+    pub fn new(kind: TransferKind, title: impl Into<String>, file_name: impl Into<String>) -> Self {
+        let now = Instant::now();
         Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind,
             title: title.into(),
             upload_id: None,
             file_name: file_name.into(),
+            local_path: None,
             transferred: 0,
             total: 0,
             file_index: None,
             file_count: None,
-            started_at: Instant::now(),
+            started_at: now,
+            last_sample_at: now,
+            last_sample_bytes: 0,
+            ewma_bytes_per_sec: 0.0,
             completed: false,
             cancelled: false,
             error: None,
             uploaded_count: None,
             failed_count: None,
         }
+    }
+
+    pub fn with_local_path(mut self, path: PathBuf) -> Self {
+        self.local_path = Some(path);
+        self
+    }
+
+    /// 以 EWMA（指数加权移动平均，alpha = 0.3，采样间隔 >= 250ms）平滑更新传输进度与瞬时速率
+    pub fn update_progress(&mut self, transferred: u64, total: u64) {
+        self.update_progress_at(transferred, total, Instant::now());
+    }
+
+    pub fn update_progress_at(&mut self, transferred: u64, total: u64, now: Instant) {
+        self.transferred = transferred;
+        self.total = total;
+
+        if transferred < self.last_sample_bytes {
+            // 批量/文件夹传输切换到下一个文件时重置采样基线
+            self.last_sample_bytes = transferred;
+            self.last_sample_at = now;
+            return;
+        }
+
+        let dt = now
+            .saturating_duration_since(self.last_sample_at)
+            .as_secs_f64();
+        if dt >= 0.25 {
+            let delta = transferred.saturating_sub(self.last_sample_bytes);
+            let instant_bps = delta as f64 / dt;
+            if self.ewma_bytes_per_sec <= 1.0 {
+                self.ewma_bytes_per_sec = instant_bps;
+            } else {
+                self.ewma_bytes_per_sec = 0.3 * instant_bps + 0.7 * self.ewma_bytes_per_sec;
+            }
+            self.last_sample_at = now;
+            self.last_sample_bytes = transferred;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.completed && !self.cancelled
     }
 
     pub fn percent(&self) -> f32 {
@@ -366,7 +428,7 @@ impl TransferState {
                     return ((idx as f32 / count as f32) * 100.0).clamp(0.0, 100.0);
                 }
             }
-            if self.completed {
+            if self.completed && self.error.is_none() && !self.cancelled {
                 100.0
             } else {
                 0.0
@@ -377,12 +439,37 @@ impl TransferState {
     }
 
     pub fn speed_bytes_per_sec(&self) -> Option<u64> {
+        if self.ewma_bytes_per_sec >= 1.0 {
+            return Some(self.ewma_bytes_per_sec as u64);
+        }
         let elapsed = self.started_at.elapsed().as_secs_f64();
-        if elapsed < 0.5 || self.transferred == 0 {
+        if elapsed < 0.3 || self.transferred == 0 {
             None
         } else {
             Some((self.transferred as f64 / elapsed) as u64)
         }
+    }
+
+    pub fn eta_seconds(&self) -> Option<u64> {
+        if !self.is_active() || self.total <= self.transferred {
+            return None;
+        }
+        let speed = self.speed_bytes_per_sec()?;
+        if speed == 0 {
+            return None;
+        }
+        let remaining = self.total - self.transferred;
+        Some(remaining.div_ceil(speed))
+    }
+}
+
+pub fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
     }
 }
 
@@ -627,5 +714,25 @@ mod tests {
         assert_eq!(parent_remote_path("/docs/"), "/");
         assert_eq!(parent_remote_path("/docs/2026/"), "/docs/");
         assert_eq!(parent_remote_path("/docs/2026/q1"), "/docs/2026/");
+    }
+
+    #[test]
+    fn transfer_state_ewma_speed_and_eta_behave_smoothly() {
+        let mut t = TransferState::new(TransferKind::Download, "Download", "archive.tar.gz");
+        let t0 = t.started_at;
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        t.update_progress_at(10 * 1024 * 1024, 100 * 1024 * 1024, t1);
+        assert_eq!(t.speed_bytes_per_sec(), Some(10 * 1024 * 1024));
+        assert_eq!(t.eta_seconds(), Some(9));
+
+        // Second sample at 20 MiB/s -> EWMA = 0.3 * 20 + 0.7 * 10 = 13 MiB/s
+        let t2 = t1 + std::time::Duration::from_secs(1);
+        t.update_progress_at(30 * 1024 * 1024, 100 * 1024 * 1024, t2);
+        let speed = t.speed_bytes_per_sec().unwrap();
+        assert!((12 * 1024 * 1024..=14 * 1024 * 1024).contains(&speed));
+
+        assert_eq!(format_eta(45), "45s");
+        assert_eq!(format_eta(125), "02:05");
+        assert_eq!(format_eta(3661), "1:01:01");
     }
 }

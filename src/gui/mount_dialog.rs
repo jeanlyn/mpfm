@@ -4,6 +4,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -43,10 +44,22 @@ impl MpfmApp {
         }
     }
 
-    /// 轻量轮询器：有活跃挂载时每 2 秒刷新一次吞吐/缓存/回写状态，无挂载时低开销空转
+    /// 轻量轮询器：有活跃上传时每 1 秒刷新一次字节进度与速率，空闲或无挂载时每 2 秒低开销轮询
     pub fn start_mount_metrics_poller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let has_active_uploads = this
+                .read_with(cx, |app, _| {
+                    app.active_mounts
+                        .iter()
+                        .any(|m| m.metrics.active_uploads > 0)
+                })
+                .unwrap_or(false);
+            let interval = if has_active_uploads {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(2)
+            };
+            cx.background_executor().timer(interval).await;
             let updated = this.update(cx, |app, cx| {
                 let latest = mount_cmd::list_active_mounts();
                 let changed = latest.len() != app.active_mounts.len() || !latest.is_empty();
@@ -1233,6 +1246,96 @@ impl MpfmApp {
                                                                         },
                                                                     )),
                                                             )
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                    .when(!m.metrics.active_upload_items.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .pt_1()
+                                                .border_t_1()
+                                                .border_color(theme.border.opacity(0.5))
+                                                .children(
+                                                    m.metrics
+                                                        .active_upload_items
+                                                        .iter()
+                                                        .enumerate()
+                                                        .map(|(ui, item)| {
+                                                            let pct = if item.total_bytes > 0 {
+                                                                ((item.uploaded_bytes as f64
+                                                                    / item.total_bytes as f64)
+                                                                    * 100.0)
+                                                                    .clamp(0.0, 100.0)
+                                                                    as f32
+                                                            } else {
+                                                                0.0
+                                                            };
+                                                            let fname = item
+                                                                .vfs_path
+                                                                .rsplit('/')
+                                                                .next()
+                                                                .unwrap_or(&item.vfs_path)
+                                                                .to_string();
+                                                            let speed_suffix =
+                                                                if item.bytes_per_sec > 0 {
+                                                                    format!(
+                                                                        " · {}/s",
+                                                                        format_human_bytes(
+                                                                            item.bytes_per_sec
+                                                                        )
+                                                                    )
+                                                                } else {
+                                                                    String::new()
+                                                                };
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.0))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_2()
+                                                                        .text_size(px(11.0))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.foreground,
+                                                                                )
+                                                                                .truncate()
+                                                                                .child(fname),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.muted_foreground,
+                                                                                )
+                                                                                .flex_shrink_0()
+                                                                                .child(format!(
+                                                                                    "{} / {} ({:.0}%){}",
+                                                                                    format_human_bytes(
+                                                                                        item.uploaded_bytes
+                                                                                    ),
+                                                                                    format_human_bytes(
+                                                                                        item.total_bytes
+                                                                                    ),
+                                                                                    pct,
+                                                                                    speed_suffix
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    Progress::new((
+                                                                        "mp-up-prog",
+                                                                        i * 100 + ui,
+                                                                    ))
+                                                                    .value(pct),
+                                                                )
                                                         }),
                                                 ),
                                         )

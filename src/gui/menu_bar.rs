@@ -297,10 +297,26 @@ pub fn sync_menus_and_tray(cx: &mut App) {
             .iter()
             .any(|m| matches!(m.status, MountStatus::Syncing))
         {
-            (
-                Some("↑".to_string()),
-                "MPFM - Syncing mounted volumes...".to_string(),
-            )
+            let mut uploaded_sum = 0u64;
+            let mut total_sum = 0u64;
+            for m in &snap.active_mounts {
+                for item in &m.metrics.active_upload_items {
+                    uploaded_sum = uploaded_sum.saturating_add(item.uploaded_bytes);
+                    total_sum = total_sum.saturating_add(item.total_bytes);
+                }
+            }
+            if total_sum > 0 {
+                let pct = ((uploaded_sum as f64 / total_sum as f64) * 100.0).round() as u8;
+                (
+                    Some(format!("↑{}%", pct.min(100))),
+                    format!("MPFM - Syncing mounted volumes ({}%)...", pct.min(100)),
+                )
+            } else {
+                (
+                    Some("↑".to_string()),
+                    "MPFM - Syncing mounted volumes...".to_string(),
+                )
+            }
         } else if !snap.active_mounts.is_empty() {
             (
                 None,
