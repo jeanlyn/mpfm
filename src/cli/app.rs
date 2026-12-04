@@ -8,8 +8,12 @@ use clap::{ArgMatches, Command};
 use log::debug;
 use serde_json::Value;
 
+use crate::core::mount_config::{MountBackendKind, MountConfigEntry, MountConfigStore};
 use crate::core::operator;
+use crate::core::paths::active_mounts_state_path;
 use crate::core::{ConnectionConfig, ConnectionManager, Error, Result};
+use crate::mount::types::ActiveMountStateRecord;
+use crate::mount::MountManager;
 use crate::protocols::create_protocol;
 
 #[allow(dead_code)]
@@ -49,6 +53,8 @@ impl App {
             Some(("rm", sub_matches)) => self.handle_rm_command(sub_matches).await,
             Some(("mkdir", sub_matches)) => self.handle_mkdir_command(sub_matches).await,
             Some(("stat", sub_matches)) => self.handle_stat_command(sub_matches).await,
+            Some(("mount", sub_matches)) => self.handle_mount_command(sub_matches).await,
+            Some(("umount", sub_matches)) => self.handle_umount_command(sub_matches).await,
             _ => Err(Error::new_other("无效的命令")),
         }
     }
@@ -389,6 +395,121 @@ impl App {
 
         println!("内容 MD5: {:?}", meta.content_md5());
 
+        Ok(())
+    }
+
+    async fn handle_mount_command(&mut self, matches: &ArgMatches) -> Result<()> {
+        if let Some(("list", _)) = matches.subcommand() {
+            let state_records: Vec<ActiveMountStateRecord> = active_mounts_state_path()
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+
+            if state_records.is_empty() {
+                println!("当前没有活跃的本地挂载");
+            } else {
+                println!("{:<36} {:<14} {:<8} {}", "连接 ID", "后端", "PID", "挂载路径");
+                println!("{:-<36} {:-<14} {:-<8} {:-<32}", "", "", "", "");
+                for rec in &state_records {
+                    println!(
+                        "{:<36} {:<14} {:<8} {}",
+                        rec.connection_id,
+                        rec.backend.display_name(),
+                        rec.pid,
+                        rec.mount_point.display()
+                    );
+                }
+            }
+
+            if let Ok(store) = MountConfigStore::open_default() {
+                if let Ok(saved) = store.list_all() {
+                    if !saved.is_empty() {
+                        println!("\n已保存挂载配置:");
+                        for cfg in saved {
+                            let mode = if cfg.read_only { "RO" } else { "RW" };
+                            println!(
+                                "  - {} ({}) [{}] prefix={} auto={}",
+                                cfg.mount_name,
+                                cfg.connection_id,
+                                mode,
+                                cfg.normalized_sub_prefix(),
+                                cfg.auto_mount
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let conn_id = matches
+            .get_one::<String>("connection")
+            .ok_or_else(|| Error::new_config("请提供 --connection <id>，或运行 `mount list` 查看列表"))?;
+        let conn = self
+            .conn_manager
+            .get_connection(conn_id)
+            .cloned()
+            .ok_or_else(|| Error::new_not_found(&format!("未找到连接: {}", conn_id)))?;
+
+        let backend_str = matches
+            .get_one::<String>("backend")
+            .map(String::as_str)
+            .unwrap_or("auto");
+        let backend = MountBackendKind::from_cli_str(backend_str).ok_or_else(|| {
+            Error::new_config(&format!(
+                "不支持的后端类型 '{}', 可选值: auto, nfs, fuse, webdav",
+                backend_str
+            ))
+        })?;
+
+        let mut cfg = MountConfigStore::open_default()
+            .ok()
+            .and_then(|s| s.get(&conn.id).ok().flatten())
+            .unwrap_or_else(|| MountConfigEntry::default_for_connection(&conn.id, &conn.name));
+
+        if let Some(p) = matches.get_one::<String>("path") {
+            cfg.mount_point = Some(PathBuf::from(p));
+        }
+        if let Some(prefix) = matches.get_one::<String>("prefix") {
+            cfg.sub_prefix = prefix.clone();
+        }
+        // CLI 默认只读，仅在显式传入 --read-write 时开启写入
+        cfg.read_only = !matches.get_flag("read_write");
+        cfg.backend = backend;
+        cfg.reveal_on_mount = !matches.get_flag("no_reveal");
+
+        let manager = MountManager::global();
+        manager.recover_stale_mounts_on_startup();
+
+        let info = manager.mount_connection(&conn, cfg, None).await?;
+        let mode_label = if info.read_only { "只读 (RO)" } else { "读写 (RW)" };
+        println!(
+            "已挂载 \"{}\" [{}] → {} (引擎: {})",
+            info.connection_name,
+            mode_label,
+            info.mount_point.display(),
+            info.backend.display_name()
+        );
+        println!("按 Ctrl-C 安全弹出并退出...");
+
+        let _ = tokio::signal::ctrl_c().await;
+        println!("\n正在刷盘并安全弹出 {} ...", info.mount_point.display());
+        if let Err(err) = manager.unmount_connection(&conn.id, false).await {
+            eprintln!("常规弹出失败 ({}), 尝试强制安全弹出...", err);
+            manager.unmount_connection(&conn.id, true).await?;
+        }
+        println!("已安全弹出");
+        Ok(())
+    }
+
+    async fn handle_umount_command(&mut self, matches: &ArgMatches) -> Result<()> {
+        let target = matches.get_one::<String>("target").unwrap();
+        let force = matches.get_flag("force");
+        MountManager::global()
+            .unmount_by_id_or_path(target, force)
+            .await?;
+        println!("已安全弹出: {}", target);
         Ok(())
     }
 }

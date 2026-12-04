@@ -149,6 +149,59 @@ pub fn build_cli() -> Command {
                 )
                 .arg(Arg::new("path").help("远程路径").required(true)),
         )
+        .subcommand(
+            Command::new("mount")
+                .about("将远程连接挂载到本地目录/盘符（默认只读，按 Ctrl-C 安全弹出）")
+                .subcommand(Command::new("list").about("列出当前活跃及已保存的本地挂载"))
+                .arg(
+                    Arg::new("connection")
+                        .short('c')
+                        .long("connection")
+                        .help("连接 ID"),
+                )
+                .arg(
+                    Arg::new("path")
+                        .short('p')
+                        .long("path")
+                        .help("自定义挂载目录或 Windows 盘符（留空使用安全默认路径 ~/MPFM/<名称>）"),
+                )
+                .arg(
+                    Arg::new("prefix")
+                        .long("prefix")
+                        .help("仅挂载远端指定子路径前缀（默认 /）")
+                        .default_value("/"),
+                )
+                .arg(
+                    Arg::new("read_write")
+                        .long("read-write")
+                        .help("开启读写模式（默认只读以防误删远端数据）")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("backend")
+                        .long("backend")
+                        .help("挂载后端引擎 (auto, nfs, fuse, webdav)")
+                        .default_value("auto"),
+                )
+                .arg(
+                    Arg::new("no_reveal")
+                        .long("no-reveal")
+                        .help("挂载后不自动打开系统文件管理器")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
+            Command::new("umount")
+                .about("安全弹出本地挂载点")
+                .arg(Arg::new("target").help("连接 ID 或挂载路径").required(true))
+                .arg(
+                    Arg::new("force")
+                        .short('f')
+                        .long("force")
+                        .help("强制弹出（目录正被占用时使用）")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -192,5 +245,60 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn mount_defaults_to_read_only_and_supports_list_and_umount() {
+        let m = build_cli()
+            .try_get_matches_from(["mpfm", "mount", "-c", "conn-123"])
+            .unwrap();
+        let sub = m.subcommand_matches("mount").unwrap();
+        assert_eq!(
+            sub.get_one::<String>("connection").map(String::as_str),
+            Some("conn-123")
+        );
+        assert!(
+            !sub.get_flag("read_write"),
+            "CLI mount must default to read-only"
+        );
+        assert_eq!(
+            sub.get_one::<String>("backend").map(String::as_str),
+            Some("auto")
+        );
+
+        let rw = build_cli()
+            .try_get_matches_from([
+                "mpfm",
+                "mount",
+                "-c",
+                "conn-123",
+                "--read-write",
+                "--prefix",
+                "/logs",
+                "--backend",
+                "nfs",
+            ])
+            .unwrap();
+        let rw_sub = rw.subcommand_matches("mount").unwrap();
+        assert!(rw_sub.get_flag("read_write"));
+        assert_eq!(
+            rw_sub.get_one::<String>("prefix").map(String::as_str),
+            Some("/logs")
+        );
+
+        let list = build_cli()
+            .try_get_matches_from(["mpfm", "mount", "list"])
+            .unwrap();
+        assert!(list
+            .subcommand_matches("mount")
+            .unwrap()
+            .subcommand_matches("list")
+            .is_some());
+
+        let um = build_cli()
+            .try_get_matches_from(["mpfm", "umount", "/Users/me/MPFM/S3", "--force"])
+            .unwrap();
+        let um_sub = um.subcommand_matches("umount").unwrap();
+        assert!(um_sub.get_flag("force"));
     }
 }
