@@ -21,7 +21,12 @@ use self::xdr::{read_rpc_record, write_rpc_record};
 /// 仅绑定 127.0.0.1 随机高端口的纯 Rust 异步 NFSv3 + MOUNTv3 服务端
 pub async fn start_loopback_server(
     vfs: Arc<VfsEngine>,
-) -> Result<(u16, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+) -> Result<(
+    u16,
+    String,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| Error::new_io(&format!("绑定本地 NFSv3 环回端口失败: {}", e)))?;
@@ -352,9 +357,10 @@ mod tests {
         let server_task = tokio::spawn(handle_rpc_stream(server, ctx));
 
         // 0a. Another local UID is rejected at RPC auth layer (MSG_DENIED)
-        let other_uid_req = build_rpc_call_sys(99, MOUNT_PROGRAM, MOUNT_VERSION, 1, owner_uid + 1, |w| {
-            w.write_string(&token);
-        });
+        let other_uid_req =
+            build_rpc_call_sys(99, MOUNT_PROGRAM, MOUNT_VERSION, 1, owner_uid + 1, |w| {
+                w.write_string(&token);
+            });
         let other_uid_rep = rpc_roundtrip(&mut client, &other_uid_req).await;
         let mut r = XdrReader::new(&other_uid_rep);
         assert_eq!(r.read_u32().unwrap(), 99);
@@ -362,9 +368,10 @@ mod tests {
         assert_eq!(r.read_u32().unwrap(), MSG_DENIED);
 
         // 0b. Wrong mount path token "/" is rejected with NFS3ERR_ACCES (13)
-        let wrong_tok_req = build_rpc_call_sys(98, MOUNT_PROGRAM, MOUNT_VERSION, 1, owner_uid, |w| {
-            w.write_string("/");
-        });
+        let wrong_tok_req =
+            build_rpc_call_sys(98, MOUNT_PROGRAM, MOUNT_VERSION, 1, owner_uid, |w| {
+                w.write_string("/");
+            });
         let wrong_tok_rep = rpc_roundtrip(&mut client, &wrong_tok_req).await;
         let mut r = XdrReader::new(&wrong_tok_rep);
         assert_eq!(r.read_u32().unwrap(), 98);
@@ -444,7 +451,11 @@ mod tests {
         assert!(r.read_bool().unwrap());
         let _ = r.read_fixed(84).unwrap();
         let granted = r.read_u32().unwrap();
-        assert_eq!(granted & 0x1c, 0, "read-only mount must clear write/delete access bits");
+        assert_eq!(
+            granted & 0x1c,
+            0,
+            "read-only mount must clear write/delete access bits"
+        );
 
         // 5. NFSPROC3_REMOVE in read-only returns NFS3ERR_ROFS (30)
         let rm_req = build_rpc_call_sys(5, NFS_PROGRAM, NFS_VERSION, 12, owner_uid, |w| {
@@ -533,7 +544,7 @@ mod tests {
             w.write_opaque(&root_fh);
             w.write_string("secret.txt");
             w.write_u32(1); // GUARDED
-            // empty sattr3: mode=false, uid=false, gid=false, size=false, atime=0, mtime=0
+                            // empty sattr3: mode=false, uid=false, gid=false, size=false, atime=0, mtime=0
             w.write_bool(false);
             w.write_bool(false);
             w.write_bool(false);
@@ -647,7 +658,11 @@ mod tests {
         assert!(r.read_bool().unwrap()); // post_op
         let _ = r.read_fixed(84).unwrap();
         assert_eq!(r.read_u32().unwrap(), 4);
-        assert_eq!(r.read_u32().unwrap(), 0, "buffered write must reply UNSTABLE(0)");
+        assert_eq!(
+            r.read_u32().unwrap(),
+            0,
+            "buffered write must reply UNSTABLE(0)"
+        );
 
         // 2. WRITE with FILE_SYNC (2) -> must flush to remote BEFORE replying FILE_SYNC(2)
         let w_sync = build_rpc_call_sys(21, NFS_PROGRAM, NFS_VERSION, 7, owner_uid, |w| {
@@ -669,7 +684,11 @@ mod tests {
         assert!(r.read_bool().unwrap());
         let _ = r.read_fixed(84).unwrap();
         assert_eq!(r.read_u32().unwrap(), 6);
-        assert_eq!(r.read_u32().unwrap(), 2, "FILE_SYNC reply must match flushed remote");
+        assert_eq!(
+            r.read_u32().unwrap(),
+            2,
+            "FILE_SYNC reply must match flushed remote"
+        );
         assert_eq!(
             std::fs::read(remote.path().join("sync.txt")).unwrap(),
             b"synced"
@@ -681,7 +700,8 @@ mod tests {
 
     #[test]
     fn macos_mount_nfs_args_include_soft_intr_and_rdonly() {
-        let args = build_macos_mount_nfs_args(41234, "/tokabc", Path::new("/Users/me/MPFM/S3"), true);
+        let args =
+            build_macos_mount_nfs_args(41234, "/tokabc", Path::new("/Users/me/MPFM/S3"), true);
         let opts = &args[1];
         assert!(opts.contains("soft"));
         assert!(opts.contains("intr"));

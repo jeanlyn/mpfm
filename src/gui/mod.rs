@@ -376,8 +376,11 @@ fn unmount_all_before_quit() {
     if active.is_empty() {
         return;
     }
-    info!("退出 MPFM 前正在刷盘并安全弹出 {} 个本地挂载卷...", active.len());
-    let _ = tokio_runtime().block_on(async {
+    info!(
+        "退出 MPFM 前正在刷盘并安全弹出 {} 个本地挂载卷...",
+        active.len()
+    );
+    tokio_runtime().block_on(async {
         // 先执行优雅卸载（等待所有活跃及待传写回完成，不强制截断上传）
         let graceful = tokio::time::timeout(
             std::time::Duration::from_secs(15),

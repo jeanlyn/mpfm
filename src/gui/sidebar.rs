@@ -609,17 +609,19 @@ impl MpfmApp {
                                     }),
                                 )
                                 .item(
-                                    PopupMenuItem::new(st.pick("复制本地挂载路径", "Copy Mount Path"))
-                                        .icon(lucide("copy"))
-                                        .on_click({
-                                            let ent = ent.clone();
-                                            let id = id_copy_mp.clone();
-                                            move |_, window, cx| {
-                                                ent.update(cx, |app, cx| {
-                                                    app.copy_mount_path(&id, window, cx);
-                                                });
-                                            }
-                                        }),
+                                    PopupMenuItem::new(
+                                        st.pick("复制本地挂载路径", "Copy Mount Path"),
+                                    )
+                                    .icon(lucide("copy"))
+                                    .on_click({
+                                        let ent = ent.clone();
+                                        let id = id_copy_mp.clone();
+                                        move |_, window, cx| {
+                                            ent.update(cx, |app, cx| {
+                                                app.copy_mount_path(&id, window, cx);
+                                            });
+                                        }
+                                    }),
                                 )
                                 .item(
                                     PopupMenuItem::new(st.pick("挂载选项...", "Mount Options..."))
@@ -867,7 +869,9 @@ impl MpfmApp {
                                         .icon(lucide("x").text_color(theme.muted_foreground))
                                         .tooltip(s.pick("安全弹出挂载", "Safe Eject"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.unmount_connection_flow(&cid_um, false, window, cx);
+                                            this.unmount_connection_flow(
+                                                &cid_um, false, window, cx,
+                                            );
                                         })),
                                 )
                             })

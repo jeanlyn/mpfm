@@ -136,7 +136,14 @@ pub fn encode_fuse_attr_out(attr: &VfsAttr, uid: u32, gid: u32) -> Vec<u8> {
 }
 
 /// 编码单条 `struct fuse_dirent`（8 字节对齐）
-pub fn append_fuse_dirent(out: &mut Vec<u8>, ino: u64, off: u64, kind: VfsNodeKind, name: &str, max_size: usize) -> bool {
+pub fn append_fuse_dirent(
+    out: &mut Vec<u8>,
+    ino: u64,
+    off: u64,
+    kind: VfsNodeKind,
+    name: &str,
+    max_size: usize,
+) -> bool {
     let name_bytes = name.as_bytes();
     let rec_len = (24 + name_bytes.len() + 7) & !7;
     if out.len() + rec_len > max_size {
@@ -198,7 +205,11 @@ pub async fn dispatch_fuse_request(
                     0,
                     &encode_fuse_entry_out(&attr, uid, gid),
                 )),
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_GETATTR => match vfs.getattr(hdr.nodeid).await {
@@ -207,7 +218,11 @@ pub async fn dispatch_fuse_request(
                 0,
                 &encode_fuse_attr_out(&attr, uid, gid),
             )),
-            Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+            Err(e) => Some(build_fuse_reply(
+                hdr.unique,
+                -vfs_err_to_linux_errno(&e),
+                &[],
+            )),
         },
         FUSE_SETATTR => {
             if body.len() < 40 {
@@ -228,7 +243,11 @@ pub async fn dispatch_fuse_request(
                     0,
                     &encode_fuse_attr_out(&attr, uid, gid),
                 )),
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_OPEN | FUSE_OPENDIR => {
@@ -239,7 +258,11 @@ pub async fn dispatch_fuse_request(
         }
         FUSE_FLUSH | FUSE_FSYNC => match vfs.commit(hdr.nodeid).await {
             Ok(()) => Some(build_fuse_reply(hdr.unique, 0, &[])),
-            Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+            Err(e) => Some(build_fuse_reply(
+                hdr.unique,
+                -vfs_err_to_linux_errno(&e),
+                &[],
+            )),
         },
         FUSE_RELEASE => {
             if let Err(e) = vfs.commit(hdr.nodeid).await {
@@ -260,7 +283,11 @@ pub async fn dispatch_fuse_request(
             let size = u32::from_ne_bytes(body[16..20].try_into().unwrap());
             match vfs.read(hdr.nodeid, offset, size).await {
                 Ok((data, _)) => Some(build_fuse_reply(hdr.unique, 0, &data)),
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_WRITE => {
@@ -276,7 +303,11 @@ pub async fn dispatch_fuse_request(
                     out[0..4].copy_from_slice(&(written as u32).to_ne_bytes());
                     Some(build_fuse_reply(hdr.unique, 0, &out))
                 }
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_READDIR => {
@@ -287,11 +318,23 @@ pub async fn dispatch_fuse_request(
             let max_size = u32::from_ne_bytes(body[16..20].try_into().unwrap()) as usize;
             let dir_attr = match vfs.getattr(hdr.nodeid).await {
                 Ok(a) => a,
-                Err(e) => return Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => {
+                    return Some(build_fuse_reply(
+                        hdr.unique,
+                        -vfs_err_to_linux_errno(&e),
+                        &[],
+                    ))
+                }
             };
             let entries = match vfs.readdir(hdr.nodeid).await {
                 Ok(e) => e,
-                Err(e) => return Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => {
+                    return Some(build_fuse_reply(
+                        hdr.unique,
+                        -vfs_err_to_linux_errno(&e),
+                        &[],
+                    ))
+                }
             };
             let parent_ino = vfs
                 .lookup(hdr.nodeid, "..")
@@ -330,7 +373,11 @@ pub async fn dispatch_fuse_request(
                     out.extend_from_slice(&0u64.to_ne_bytes()); // open_flags + pad
                     Some(build_fuse_reply(hdr.unique, 0, &out))
                 }
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_MKDIR => {
@@ -346,7 +393,11 @@ pub async fn dispatch_fuse_request(
                     0,
                     &encode_fuse_entry_out(&attr, uid, gid),
                 )),
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_UNLINK => {
@@ -355,7 +406,11 @@ pub async fn dispatch_fuse_request(
             };
             match vfs.remove_file(hdr.nodeid, name).await {
                 Ok(()) => Some(build_fuse_reply(hdr.unique, 0, &[])),
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_RMDIR => {
@@ -364,7 +419,11 @@ pub async fn dispatch_fuse_request(
             };
             match vfs.rmdir(hdr.nodeid, name).await {
                 Ok(()) => Some(build_fuse_reply(hdr.unique, 0, &[])),
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_RENAME => {
@@ -380,7 +439,11 @@ pub async fn dispatch_fuse_request(
             };
             match vfs.rename(hdr.nodeid, oldname, newdir, newname).await {
                 Ok(()) => Some(build_fuse_reply(hdr.unique, 0, &[])),
-                Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+                Err(e) => Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                )),
             }
         }
         FUSE_ACCESS => {
@@ -398,12 +461,17 @@ pub async fn dispatch_fuse_request(
             // struct fuse_kstatfs (80 bytes)
             let mut out = [0u8; 80];
             let blocks: u64 = 256 * 1024 * 1024; // 1 TiB in 4KB blocks
-            let bfree: u64 = if vfs.is_read_only() { 0 } else { 128 * 1024 * 1024 };
+            let bfree: u64 = if vfs.is_read_only() {
+                0
+            } else {
+                128 * 1024 * 1024
+            };
             out[0..8].copy_from_slice(&blocks.to_ne_bytes());
             out[8..16].copy_from_slice(&bfree.to_ne_bytes());
             out[16..24].copy_from_slice(&bfree.to_ne_bytes());
             out[24..32].copy_from_slice(&1_000_000u64.to_ne_bytes());
-            out[32..40].copy_from_slice(&(if vfs.is_read_only() { 0u64 } else { 500_000 }).to_ne_bytes());
+            out[32..40]
+                .copy_from_slice(&(if vfs.is_read_only() { 0u64 } else { 500_000 }).to_ne_bytes());
             out[40..44].copy_from_slice(&4096u32.to_ne_bytes());
             out[44..48].copy_from_slice(&255u32.to_ne_bytes());
             out[48..52].copy_from_slice(&4096u32.to_ne_bytes());
@@ -486,7 +554,11 @@ mod linux_impl {
             opts.push_str(",ro");
         }
 
-        let helper = if Command::new("fusermount3").arg("--version").output().is_ok() {
+        let helper = if Command::new("fusermount3")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
             "fusermount3"
         } else {
             "fusermount"
@@ -619,7 +691,11 @@ mod linux_impl {
 
     pub fn unmount_impl(mount_point: &Path, force: bool) -> Result<()> {
         let mp = mount_point.to_string_lossy().into_owned();
-        let helper = if Command::new("fusermount3").arg("--version").output().is_ok() {
+        let helper = if Command::new("fusermount3")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
             "fusermount3"
         } else {
             "fusermount"
@@ -693,9 +769,10 @@ mod tests {
         );
 
         // INIT
-        let init_rep = dispatch_fuse_request(&vfs, &build_fuse_req(FUSE_INIT, 1, 0, &[]), 1000, 1000)
-            .await
-            .unwrap();
+        let init_rep =
+            dispatch_fuse_request(&vfs, &build_fuse_req(FUSE_INIT, 1, 0, &[]), 1000, 1000)
+                .await
+                .unwrap();
         let err = i32::from_ne_bytes(init_rep[4..8].try_into().unwrap());
         assert_eq!(err, 0);
 

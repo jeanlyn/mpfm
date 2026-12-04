@@ -104,7 +104,13 @@ pub struct VfsAttr {
 }
 
 impl VfsAttr {
-    pub fn file(ino: u64, size: u64, mtime_secs: u64, read_only: bool, etag: Option<String>) -> Self {
+    pub fn file(
+        ino: u64,
+        size: u64,
+        mtime_secs: u64,
+        read_only: bool,
+        etag: Option<String>,
+    ) -> Self {
         Self {
             ino,
             kind: VfsNodeKind::File,
@@ -394,7 +400,9 @@ impl VfsEngine {
         }
 
         // 3. 穿透到 OpenDAL stat
-        self.metrics.meta_cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .meta_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
         let _permit = self
             .read_sem
             .acquire()
@@ -539,7 +547,9 @@ impl VfsEngine {
     }
 
     async fn fetch_remote_readdir(&self, dir_path: &str) -> VfsResult<Arc<Vec<VfsDirEntry>>> {
-        self.metrics.meta_cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .meta_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
         let _permit = self
             .read_sem
             .acquire()
@@ -547,7 +557,11 @@ impl VfsEngine {
             .map_err(|_| VfsError::Io("read semaphore closed".into()))?;
 
         let list_key = to_opendal_key(&self.config.sub_prefix, dir_path, true);
-        let list_has_size = self.operator.info().full_capability().list_has_content_length;
+        let list_has_size = self
+            .operator
+            .info()
+            .full_capability()
+            .list_has_content_length;
         let mut lister = self
             .operator
             .lister_with(&list_key)
@@ -605,13 +619,7 @@ impl VfsEngine {
         if dir_path == "/" && self.config.ignore_os_junk {
             entries.push(VfsDirEntry {
                 name: ".metadata_never_index".to_string(),
-                attr: VfsAttr::file(
-                    SPOTLIGHT_OPTOUT_INODE,
-                    0,
-                    self.mounted_at_secs,
-                    true,
-                    None,
-                ),
+                attr: VfsAttr::file(SPOTLIGHT_OPTOUT_INODE, 0, self.mounted_at_secs, true, None),
             });
         }
 
@@ -1503,7 +1511,11 @@ mod tests {
         Operator::new(builder).unwrap().finish()
     }
 
-    fn make_vfs_config(read_only: bool, cache_dir: Option<PathBuf>, spool_dir: Option<PathBuf>) -> VfsConfig {
+    fn make_vfs_config(
+        read_only: bool,
+        cache_dir: Option<PathBuf>,
+        spool_dir: Option<PathBuf>,
+    ) -> VfsConfig {
         VfsConfig {
             connection_id: "test-conn".to_string(),
             sub_prefix: "/".to_string(),
@@ -1670,7 +1682,11 @@ mod tests {
         let remote = TempDir::new().unwrap();
         let spool = TempDir::new().unwrap();
         std::fs::create_dir_all(remote.path().join("old_dir")).unwrap();
-        std::fs::write(remote.path().join("old_dir/existing.txt"), b"already-remote").unwrap();
+        std::fs::write(
+            remote.path().join("old_dir/existing.txt"),
+            b"already-remote",
+        )
+        .unwrap();
 
         let op = make_fs_operator(remote.path());
         let mut profile = MountProtocolProfile::for_test_backend();

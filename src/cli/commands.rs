@@ -160,10 +160,9 @@ pub fn build_cli() -> Command {
                         .help("连接 ID"),
                 )
                 .arg(
-                    Arg::new("path")
-                        .short('p')
-                        .long("path")
-                        .help("自定义挂载目录或 Windows 盘符（留空使用安全默认路径 ~/MPFM/<名称>）"),
+                    Arg::new("path").short('p').long("path").help(
+                        "自定义挂载目录或 Windows 盘符（留空使用安全默认路径 ~/MPFM/<名称>）",
+                    ),
                 )
                 .arg(
                     Arg::new("prefix")

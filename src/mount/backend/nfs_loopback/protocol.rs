@@ -395,10 +395,7 @@ async fn handle_nfs_v3(
                                         | ACCESS3_DELETE
                                 }
                                 VfsNodeKind::File => {
-                                    ACCESS3_READ
-                                        | ACCESS3_MODIFY
-                                        | ACCESS3_EXTEND
-                                        | ACCESS3_EXECUTE
+                                    ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_EXECUTE
                                 }
                             }
                         };
@@ -787,7 +784,7 @@ async fn handle_nfs_v3(
             w.write_u32(4096); // wtmult
             w.write_u32(NFS_DIR_PREF_SIZE); // dtpref
             w.write_u64(u64::MAX / 2); // maxfilesize
-            // time_delta (1 second)
+                                       // time_delta (1 second)
             w.write_u32(1);
             w.write_u32(0);
             w.write_u32(FSF3_HOMOGENEOUS | FSF3_CANSETTIME);

@@ -445,7 +445,10 @@ impl MountConfigStore {
         Self { config_path }
     }
 
-    fn load_unlocked(config_path: &Path, strict: bool) -> Result<HashMap<String, MountConfigEntry>> {
+    fn load_unlocked(
+        config_path: &Path,
+        strict: bool,
+    ) -> Result<HashMap<String, MountConfigEntry>> {
         if !config_path.exists() {
             return Ok(HashMap::new());
         }

@@ -45,31 +45,30 @@ impl MpfmApp {
 
     /// 轻量轮询器：有活跃挂载时每 2 秒刷新一次吞吐/缓存/回写状态，无挂载时低开销空转
     pub fn start_mount_metrics_poller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(2))
-                    .await;
-                let updated = this.update(cx, |app, cx| {
-                    let latest = mount_cmd::list_active_mounts();
-                    let changed = latest.len() != app.active_mounts.len()
-                        || !latest.is_empty();
-                    if changed {
-                        app.active_mounts = latest;
-                        app.sync_menu_bar_snapshot(cx);
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    break;
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let updated = this.update(cx, |app, cx| {
+                let latest = mount_cmd::list_active_mounts();
+                let changed = latest.len() != app.active_mounts.len() || !latest.is_empty();
+                if changed {
+                    app.active_mounts = latest;
+                    app.sync_menu_bar_snapshot(cx);
+                    cx.notify();
                 }
+            });
+            if updated.is_err() {
+                break;
             }
         })
         .detach();
     }
 
     /// 启动时自动挂载已勾选 `auto_mount = true` 的连接
-    pub fn auto_mount_configured_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn auto_mount_configured_connections(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let saved = mount_cmd::list_all_saved_mount_configs();
         let to_mount: Vec<MountConfigEntry> = saved
             .into_iter()
@@ -142,9 +141,10 @@ impl MpfmApp {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
 
-        let rx = spawn_tokio(async move {
-            mount_cmd::mount_connection(conn_id, cfg, custom_root).await
-        });
+        let rx =
+            spawn_tokio(
+                async move { mount_cmd::mount_connection(conn_id, cfg, custom_root).await },
+            );
 
         let s = Strings(lang);
         Self::notify_info(
@@ -241,7 +241,10 @@ impl MpfmApp {
         });
         let path_placeholder = if cfg!(target_os = "windows") {
             Strings(lang)
-                .pick("留空自动分配盘符 (如 M:)", "Leave blank for auto drive (e.g. M:)")
+                .pick(
+                    "留空自动分配盘符 (如 M:)",
+                    "Leave blank for auto drive (e.g. M:)",
+                )
                 .to_string()
         } else {
             format!("{}/{}", default_root, initial.mount_name)
@@ -649,7 +652,8 @@ impl MpfmApp {
             .map(|m| m.connection_name.clone())
             .unwrap_or_else(|| cid.clone());
 
-        let rx = spawn_tokio(async move { mount_cmd::unmount_connection(cid.clone(), force).await });
+        let rx =
+            spawn_tokio(async move { mount_cmd::unmount_connection(cid.clone(), force).await });
         let cid_retry = connection_id.to_string();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -778,7 +782,8 @@ impl MpfmApp {
                     app.refresh_active_mounts(cx);
                     if errors.is_empty() {
                         Self::notify_success(
-                            Strings(app.lang).pick("已安全弹出全部挂载卷", "Ejected all mounted volumes"),
+                            Strings(app.lang)
+                                .pick("已安全弹出全部挂载卷", "Ejected all mounted volumes"),
                             window,
                             cx,
                         );
@@ -843,7 +848,8 @@ impl MpfmApp {
                     app.refresh_active_mounts(cx);
                     match res {
                         Ok(()) => Self::notify_success(
-                            Strings(app.lang).pick("已同步本地写回队列", "Flushed write-back queue"),
+                            Strings(app.lang)
+                                .pick("已同步本地写回队列", "Flushed write-back queue"),
                             window,
                             cx,
                         ),
@@ -1000,11 +1006,9 @@ impl MpfmApp {
                                     _ => theme.muted_foreground,
                                 };
                                 let total_reqs = m.metrics.cache_hits + m.metrics.cache_misses;
-                                let hit_pct = if total_reqs > 0 {
-                                    (m.metrics.cache_hits * 100) / total_reqs
-                                } else {
-                                    100
-                                };
+                                let hit_pct = (m.metrics.cache_hits * 100)
+                                    .checked_div(total_reqs)
+                                    .unwrap_or(100);
                                 let pending_total =
                                     m.metrics.pending_uploads + m.metrics.active_uploads;
 

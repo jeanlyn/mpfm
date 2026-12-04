@@ -409,7 +409,7 @@ impl App {
             if state_records.is_empty() {
                 println!("当前没有活跃的本地挂载");
             } else {
-                println!("{:<36} {:<14} {:<8} {}", "连接 ID", "后端", "PID", "挂载路径");
+                println!("{:<36} {:<14} {:<8} 挂载路径", "连接 ID", "后端", "PID");
                 println!("{:-<36} {:-<14} {:-<8} {:-<32}", "", "", "", "");
                 for rec in &state_records {
                     println!(
@@ -443,9 +443,9 @@ impl App {
             return Ok(());
         }
 
-        let conn_id = matches
-            .get_one::<String>("connection")
-            .ok_or_else(|| Error::new_config("请提供 --connection <id>，或运行 `mount list` 查看列表"))?;
+        let conn_id = matches.get_one::<String>("connection").ok_or_else(|| {
+            Error::new_config("请提供 --connection <id>，或运行 `mount list` 查看列表")
+        })?;
         let conn = self
             .conn_manager
             .get_connection(conn_id)
@@ -483,7 +483,11 @@ impl App {
         manager.recover_stale_mounts_on_startup();
 
         let info = manager.mount_connection(&conn, cfg, None).await?;
-        let mode_label = if info.read_only { "只读 (RO)" } else { "读写 (RW)" };
+        let mode_label = if info.read_only {
+            "只读 (RO)"
+        } else {
+            "读写 (RW)"
+        };
         println!(
             "已挂载 \"{}\" [{}] → {} (引擎: {})",
             info.connection_name,

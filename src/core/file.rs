@@ -1287,10 +1287,8 @@ impl FileManager {
                                     Some(e) => Err(e),
                                 }
                             } else {
-                                let stage_path = part_path.with_extension(format!(
-                                    "stage.{}.tmp",
-                                    Uuid::new_v4()
-                                ));
+                                let stage_path = part_path
+                                    .with_extension(format!("stage.{}.tmp", Uuid::new_v4()));
                                 let mut stage_res: std::result::Result<(), String> =
                                     match File::create(&stage_path) {
                                         Ok(mut stage_file) => {
@@ -1299,8 +1297,8 @@ impl FileManager {
                                                 match stream.try_next().await {
                                                     Ok(Some(chunk)) => {
                                                         for slice in chunk {
-                                                            if let Err(e) = stage_file
-                                                                .write_all(slice.as_ref())
+                                                            if let Err(e) =
+                                                                stage_file.write_all(slice.as_ref())
                                                             {
                                                                 err_out = Some(e.to_string());
                                                                 break;
@@ -1341,7 +1339,10 @@ impl FileManager {
             let staged = match staged_res {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!("批量下载读取文件内容失败（已跳过写入 ZIP）{}: {}", file_path, e);
+                    warn!(
+                        "批量下载读取文件内容失败（已跳过写入 ZIP）{}: {}",
+                        file_path, e
+                    );
                     failed_paths.push(file_path.clone());
                     continue;
                 }
@@ -2636,8 +2637,7 @@ mod tests {
         operator.write("unreadable.txt", "secret").await.unwrap();
 
         let unreadable_path = temp_dir.path().join("unreadable.txt");
-        std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000))
-            .unwrap();
+        std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let fm = FileManager::new(operator);
         let zip_dir = TempDir::new().unwrap();

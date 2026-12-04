@@ -823,10 +823,9 @@ impl MpfmApp {
                                 .active_mounts
                                 .iter()
                                 .any(|m| matches!(m.status, MountStatus::Syncing));
-                            let degraded = self
-                                .active_mounts
-                                .iter()
-                                .any(|m| matches!(m.status, MountStatus::Degraded | MountStatus::Error));
+                            let degraded = self.active_mounts.iter().any(|m| {
+                                matches!(m.status, MountStatus::Degraded | MountStatus::Error)
+                            });
                             let pill_color = if degraded {
                                 theme.danger
                             } else if syncing {

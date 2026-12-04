@@ -238,7 +238,9 @@ pub fn parse_rpc_call_header(reader: &mut XdrReader<'_>) -> VfsResult<RpcCallHea
 }
 
 /// 按 RFC 5531 Record Marking 协议从 TCP 流读取一条完整 RPC 消息；EOF 返回 `Ok(None)`
-pub async fn read_rpc_record<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+pub async fn read_rpc_record<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut message = Vec::new();
     loop {
         let mut header = [0u8; 4];

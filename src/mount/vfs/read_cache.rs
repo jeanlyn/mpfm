@@ -54,6 +54,7 @@ struct SeqTrack {
     streak: u32,
 }
 
+#[derive(Default)]
 struct CacheState {
     mem: HashMap<ChunkKey, MemChunkEntry>,
     mem_bytes: usize,
@@ -61,19 +62,6 @@ struct CacheState {
     disk_bytes: u64,
     inflight: HashMap<ChunkKey, Arc<Notify>>,
     seq: HashMap<String, SeqTrack>,
-}
-
-impl Default for CacheState {
-    fn default() -> Self {
-        Self {
-            mem: HashMap::new(),
-            mem_bytes: 0,
-            disk: HashMap::new(),
-            disk_bytes: 0,
-            inflight: HashMap::new(),
-            seq: HashMap::new(),
-        }
-    }
 }
 
 /// L2 分块读缓存：内存热块 + 磁盘 LRU + Singleflight 请求合并 + 顺序读自动预取
@@ -101,7 +89,10 @@ impl ChunkReadCache {
         let valid_disk_dir = disk_dir.and_then(|dir| match ensure_private_dir(&dir) {
             Ok(()) => Some(dir),
             Err(err) => {
-                warn!("创建挂载磁盘缓存目录 {:?} 失败，将仅使用内存缓存: {}", dir, err);
+                warn!(
+                    "创建挂载磁盘缓存目录 {:?} 失败，将仅使用内存缓存: {}",
+                    dir, err
+                );
                 None
             }
         });
@@ -139,23 +130,13 @@ impl ChunkReadCache {
     /// 按路径精准失效所有已缓存块（写入/删除/重命名时调用）
     pub fn invalidate_path(&self, path: &str) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let mem_keys: Vec<ChunkKey> = st
-            .mem
-            .keys()
-            .filter(|k| k.path == path)
-            .cloned()
-            .collect();
+        let mem_keys: Vec<ChunkKey> = st.mem.keys().filter(|k| k.path == path).cloned().collect();
         for k in mem_keys {
             if let Some(old) = st.mem.remove(&k) {
                 st.mem_bytes = st.mem_bytes.saturating_sub(old.data.len());
             }
         }
-        let disk_keys: Vec<ChunkKey> = st
-            .disk
-            .keys()
-            .filter(|k| k.path == path)
-            .cloned()
-            .collect();
+        let disk_keys: Vec<ChunkKey> = st.disk.keys().filter(|k| k.path == path).cloned().collect();
         for k in disk_keys {
             if let Some(old) = st.disk.remove(&k) {
                 st.disk_bytes = st.disk_bytes.saturating_sub(old.size);
@@ -468,7 +449,9 @@ impl ChunkReadCache {
             if self.max_disk_bytes > 0 {
                 let file_path = dir.join(key.disk_file_name());
                 let tmp_path = dir.join(format!("{}.tmp", key.disk_file_name()));
-                match fs::write(&tmp_path, data.as_slice()).and_then(|_| fs::rename(&tmp_path, &file_path)) {
+                match fs::write(&tmp_path, data.as_slice())
+                    .and_then(|_| fs::rename(&tmp_path, &file_path))
+                {
                     Ok(()) => Some((file_path, data.len() as u64)),
                     Err(err) => {
                         let _ = fs::remove_file(&tmp_path);
@@ -594,23 +577,53 @@ mod tests {
         ));
 
         let part1 = cache
-            .read_range(&op, &sem, "/video.bin", "video.bin", "v1", content.len() as u64, 100, 5000)
+            .read_range(
+                &op,
+                &sem,
+                "/video.bin",
+                "video.bin",
+                "v1",
+                content.len() as u64,
+                100,
+                5000,
+            )
             .await
             .unwrap();
         assert_eq!(part1, &content[100..5100]);
 
         let (hits_before, _, _) = cache.stats();
         let part2 = cache
-            .read_range(&op, &sem, "/video.bin", "video.bin", "v1", content.len() as u64, 100, 5000)
+            .read_range(
+                &op,
+                &sem,
+                "/video.bin",
+                "video.bin",
+                "v1",
+                content.len() as u64,
+                100,
+                5000,
+            )
             .await
             .unwrap();
         assert_eq!(part2, part1);
         let (hits_after, _, _) = cache.stats();
-        assert!(hits_after >= hits_before + 2, "second read must hit memory chunk cache");
+        assert!(
+            hits_after >= hits_before + 2,
+            "second read must hit memory chunk cache"
+        );
 
         // Read later chunks to exercise disk LRU quota bound
         let _ = cache
-            .read_range(&op, &sem, "/video.bin", "video.bin", "v1", content.len() as u64, 12288, 8192)
+            .read_range(
+                &op,
+                &sem,
+                "/video.bin",
+                "video.bin",
+                "v1",
+                content.len() as u64,
+                12288,
+                8192,
+            )
             .await
             .unwrap();
         let (_, _, disk_bytes) = cache.stats();

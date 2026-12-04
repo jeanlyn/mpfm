@@ -26,7 +26,9 @@ use crate::core::paths::{
 };
 use crate::protocols;
 
-use self::backend::{force_unmount_by_backend, mount_with_backend, resolve_effective_backend, RunningMount};
+use self::backend::{
+    force_unmount_by_backend, mount_with_backend, resolve_effective_backend, RunningMount,
+};
 use self::protocol_profile::MountProtocolProfile;
 use self::types::{ActiveMountInfo, ActiveMountStateRecord, MountStatus};
 use self::vfs::path_norm::to_opendal_key;
@@ -149,7 +151,7 @@ impl MountManager {
     pub fn list_active(&self) -> Vec<ActiveMountInfo> {
         let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
         let mut list: Vec<ActiveMountInfo> = guard.values().map(|m| m.snapshot()).collect();
-        list.sort_by(|a, b| a.connection_name.to_lowercase().cmp(&b.connection_name.to_lowercase()));
+        list.sort_by_key(|a| a.connection_name.to_lowercase());
         list
     }
 
@@ -203,10 +205,7 @@ impl MountManager {
         let mount_point = resolve_target_mount_point(&cfg, effective_backend, custom_root)?;
         {
             let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            if guard
-                .values()
-                .any(|m| m.running.mount_point == mount_point)
-            {
+            if guard.values().any(|m| m.running.mount_point == mount_point) {
                 return Err(Error::new_config(&format!(
                     "挂载路径已被其他连接占用: {}",
                     mount_point.display()
@@ -233,12 +232,8 @@ impl MountManager {
         let created_mount_dir = prepare_mountpoint_dir(&mount_point)?;
 
         // 6. 构建统一 VFS 引擎（L1 + L2 + L3）
-        let cache_dir = mount_cache_dir()
-            .ok()
-            .map(|root| root.join(&conn.id));
-        let spool_dir = mount_spool_dir()
-            .ok()
-            .map(|root| root.join(&conn.id));
+        let cache_dir = mount_cache_dir().ok().map(|root| root.join(&conn.id));
+        let spool_dir = mount_spool_dir().ok().map(|root| root.join(&conn.id));
         let vfs = Arc::new(VfsEngine::new(
             operator,
             VfsConfig {
@@ -337,7 +332,10 @@ impl MountManager {
                     err
                 )));
             }
-            warn!("强制卸载 {} 时存在未上传完成的文件（已保留本地暂存）: {}", connection_id, err);
+            warn!(
+                "强制卸载 {} 时存在未上传完成的文件（已保留本地暂存）: {}",
+                connection_id, err
+            );
         }
 
         let mp = managed.running.mount_point.clone();
@@ -633,10 +631,7 @@ fn is_process_alive(pid: u32) -> bool {
                 b_inherit_handle: i32,
                 dw_process_id: u32,
             ) -> *mut std::ffi::c_void;
-            fn GetExitCodeProcess(
-                h_process: *mut std::ffi::c_void,
-                lp_exit_code: *mut u32,
-            ) -> i32;
+            fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
             fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
         }
 

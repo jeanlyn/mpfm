@@ -41,23 +41,24 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await.map_err(HttpReadError::Io)?;
+        let n = reader
+            .read_line(&mut size_line)
+            .await
+            .map_err(HttpReadError::Io)?;
         if n == 0 {
             return Err(HttpReadError::Status(400, "Bad Request"));
         }
-        let size_hex = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| HttpReadError::Status(400, "Bad Request"))?;
         if chunk_len == 0 {
             // 读取可选 trailer 行直到空行
             loop {
                 let mut trailer = String::new();
-                let r = reader.read_line(&mut trailer).await.map_err(HttpReadError::Io)?;
+                let r = reader
+                    .read_line(&mut trailer)
+                    .await
+                    .map_err(HttpReadError::Io)?;
                 if r == 0 || trailer == "\r\n" || trailer == "\n" {
                     break;
                 }
@@ -75,7 +76,10 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
             .map_err(HttpReadError::Io)?;
         // 消耗每个 chunk 后的 CRLF
         let mut crlf = String::new();
-        let r = reader.read_line(&mut crlf).await.map_err(HttpReadError::Io)?;
+        let r = reader
+            .read_line(&mut crlf)
+            .await
+            .map_err(HttpReadError::Io)?;
         if r == 0 || (crlf != "\r\n" && crlf != "\n") {
             return Err(HttpReadError::Status(400, "Bad Request"));
         }
@@ -86,7 +90,10 @@ async fn read_http_request<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> std::result::Result<Option<HttpRequest>, HttpReadError> {
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await.map_err(HttpReadError::Io)?;
+    let n = reader
+        .read_line(&mut request_line)
+        .await
+        .map_err(HttpReadError::Io)?;
     if n == 0 {
         return Ok(None);
     }
@@ -101,7 +108,10 @@ async fn read_http_request<R: AsyncRead + Unpin>(
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await.map_err(HttpReadError::Io)?;
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(HttpReadError::Io)?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -131,7 +141,10 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         }
         let mut buf = vec![0u8; content_len];
         if content_len > 0 {
-            reader.read_exact(&mut buf).await.map_err(HttpReadError::Io)?;
+            reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(HttpReadError::Io)?;
         }
         buf
     } else {
@@ -241,11 +254,7 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
             let _ = write_http_response(&mut write_half, 200, "OK", &headers, &[]).await;
         }
         "PROPFIND" => {
-            let depth = req
-                .headers
-                .get("depth")
-                .map(|s| s.trim())
-                .unwrap_or("1");
+            let depth = req.headers.get("depth").map(|s| s.trim()).unwrap_or("1");
             let attr = match vfs.getattr_by_path(&vfs_path).await {
                 Ok(a) => a,
                 Err(e) => {
@@ -273,10 +282,7 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             xml.push_str("</D:multistatus>");
-            let headers = vec![(
-                "Content-Type",
-                "application/xml; charset=utf-8".to_string(),
-            )];
+            let headers = vec![("Content-Type", "application/xml; charset=utf-8".to_string())];
             let _ = write_http_response(
                 &mut write_half,
                 207,
@@ -532,8 +538,7 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
             let _ = write_http_response(&mut write_half, 204, "No Content", &[], &[]).await;
         }
         _ => {
-            let _ =
-                write_http_response(&mut write_half, 405, "Method Not Allowed", &[], &[]).await;
+            let _ = write_http_response(&mut write_half, 405, "Method Not Allowed", &[], &[]).await;
         }
     }
 }
@@ -561,7 +566,10 @@ fn append_propfind_item(xml: &mut String, secret_token: &str, vfs_path: &str, at
             attr.size
         ));
     }
-    xml.push_str(&format!("<D:getlastmodified>{}</D:getlastmodified>", modified));
+    xml.push_str(&format!(
+        "<D:getlastmodified>{}</D:getlastmodified>",
+        modified
+    ));
     if let Some(etag) = &attr.etag {
         xml.push_str(&format!(
             "<D:getetag>\"{}\"</D:getetag>",
@@ -718,7 +726,12 @@ pub fn pick_free_windows_drive() -> Result<PathBuf> {
 
 pub async fn start_webdav_loopback_server(
     vfs: Arc<VfsEngine>,
-) -> Result<(u16, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+) -> Result<(
+    u16,
+    String,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| Error::new_io(&format!("绑定本地 WebDAV 端口失败: {}", e)))?;
@@ -871,7 +884,10 @@ pub fn invoke_os_unmount_webdav(mount_point: &Path, force: bool) -> Result<()> {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(Error::new_io(&format!("卸载盘符 {} 失败: {}", drive, stderr)))
+        Err(Error::new_io(&format!(
+            "卸载盘符 {} 失败: {}",
+            drive, stderr
+        )))
     }
 
     #[cfg(target_os = "macos")]
@@ -935,7 +951,12 @@ mod tests {
         let tok = "sec123";
 
         // Missing/wrong secret token is rejected with 403 Forbidden
-        let unauth = http_call(vfs.clone(), tok, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        let unauth = http_call(
+            vfs.clone(),
+            tok,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
         assert!(unauth.contains("403 Forbidden"));
 
         let opt = http_call(

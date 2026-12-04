@@ -169,8 +169,7 @@ pub fn install_app_menus(cx: &mut App) {
         .collect();
     if mount_menu_items.is_empty() {
         mount_menu_items.push(
-            MenuItem::action(s.pick("暂无已挂载卷", "No mounted volumes"), NoAction)
-                .disabled(true),
+            MenuItem::action(s.pick("暂无已挂载卷", "No mounted volumes"), NoAction).disabled(true),
         );
     } else {
         mount_menu_items.push(MenuItem::separator());
@@ -305,10 +304,7 @@ pub fn sync_menus_and_tray(cx: &mut App) {
         } else if !snap.active_mounts.is_empty() {
             (
                 None,
-                format!(
-                    "MPFM - {} mounted volume(s)",
-                    snap.active_mounts.len()
-                ),
+                format!("MPFM - {} mounted volume(s)", snap.active_mounts.len()),
             )
         } else {
             (None, "MPFM - Multi-Protocol File Manager".to_string())

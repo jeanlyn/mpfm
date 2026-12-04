@@ -116,7 +116,10 @@ impl WriteBackSpool {
             return;
         };
         let Ok(records) = serde_json::from_str::<Vec<PersistedSpoolRecord>>(&content) else {
-            warn!("解析写回暂存清单 {:?} 失败，保留磁盘文件以供排查", manifest_path);
+            warn!(
+                "解析写回暂存清单 {:?} 失败，保留磁盘文件以供排查",
+                manifest_path
+            );
             return;
         };
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -352,14 +355,11 @@ impl WriteBackSpool {
                 .acquire()
                 .await
                 .map_err(|_| VfsError::Io("read semaphore closed".into()))?;
-            let bytes = operator
-                .read(&key)
-                .await
-                .map_err(map_opendal_err)?
-                .to_vec();
+            let bytes = operator.read(&key).await.map_err(map_opendal_err)?.to_vec();
             let mut f =
                 Self::create_private_file(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
-            f.write_all(&bytes).map_err(|e| VfsError::Io(e.to_string()))?;
+            f.write_all(&bytes)
+                .map_err(|e| VfsError::Io(e.to_string()))?;
             bytes.len() as u64
         } else {
             Self::create_private_file(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
@@ -404,7 +404,10 @@ impl WriteBackSpool {
         };
 
         let new_len = (|| -> std::io::Result<u64> {
-            let mut f = OpenOptions::new().read(true).write(true).open(&local_file)?;
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&local_file)?;
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(data)?;
             Ok(f.metadata()?.len())
@@ -524,9 +527,10 @@ impl WriteBackSpool {
         loop {
             let notify = {
                 let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let any_uploading = st.entries.iter().any(|(p, e)| {
-                    e.uploading && (p == dir_prefix || p.starts_with(&prefix_slash))
-                });
+                let any_uploading = st
+                    .entries
+                    .iter()
+                    .any(|(p, e)| e.uploading && (p == dir_prefix || p.starts_with(&prefix_slash)));
                 if !any_uploading {
                     return;
                 }
@@ -622,9 +626,17 @@ impl WriteBackSpool {
     /// 返回 `(pending_uploads, active_uploads, failed_uploads, conflicts)`
     pub fn status_counts(&self) -> (usize, usize, usize, Vec<MountConflict>) {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let pending = st.entries.values().filter(|e| e.dirty && !e.uploading).count();
+        let pending = st
+            .entries
+            .values()
+            .filter(|e| e.dirty && !e.uploading)
+            .count();
         let active = st.entries.values().filter(|e| e.uploading).count();
-        let failed = st.entries.values().filter(|e| e.last_error.is_some()).count();
+        let failed = st
+            .entries
+            .values()
+            .filter(|e| e.last_error.is_some())
+            .count();
         (pending, active, failed, st.conflicts.clone())
     }
 
@@ -788,8 +800,7 @@ impl WriteBackSpool {
                         }
                         false => {
                             // 远端已被他人修改：保存冲突副本，绝不覆盖远端新版本
-                            let (conflict_vfs, conflict_key) =
-                                self.conflict_target(vfs_path);
+                            let (conflict_vfs, conflict_key) = self.conflict_target(vfs_path);
                             warn!(
                                 "原子条件写回检测到远端冲突 {} (if_match={})，已另存为 {}",
                                 vfs_path, expected_etag, conflict_vfs
@@ -800,7 +811,9 @@ impl WriteBackSpool {
                                 remote_path: vfs_path.to_string(),
                                 conflict_path: conflict_vfs,
                                 detected_at: Utc::now().to_rfc3339(),
-                                message: "远端文件已被其他客户端修改，本地更改已另存为冲突副本以避免覆盖".to_string(),
+                                message:
+                                    "远端文件已被其他客户端修改，本地更改已另存为冲突副本以避免覆盖"
+                                        .to_string(),
                             };
                             let new_etag = operator
                                 .stat(&conflict_key)
@@ -1019,7 +1032,10 @@ mod tests {
         assert!(spool.get_meta("/.sb-1234").is_none());
         assert_eq!(spool.get_meta("/report.txt").unwrap().size, 13);
 
-        spool.flush_path(&op, &write_sem, "/report.txt").await.unwrap();
+        spool
+            .flush_path(&op, &write_sem, "/report.txt")
+            .await
+            .unwrap();
         assert!(!remote.path().join(".sb-1234").exists());
         assert_eq!(
             fs::read(remote.path().join("report.txt")).unwrap(),
