@@ -1092,23 +1092,31 @@ impl VfsEngine {
             .await
             .map_err(|_| VfsError::Io("write semaphore closed".into()))?;
 
-        if self.config.profile.supports_atomic_rename {
+        let cap = self.operator.info().full_capability();
+        let can_rename = self.config.profile.supports_atomic_rename && cap.rename;
+        let can_copy = cap.copy;
+
+        if can_rename {
             self.operator
                 .rename(&old_key, &new_key)
                 .await
                 .map_err(map_opendal_err)?;
         } else if !is_dir {
-            // S3 文件重命名：copy + delete
-            self.operator
-                .copy(&old_key, &new_key)
-                .await
-                .map_err(map_opendal_err)?;
+            if can_copy {
+                self.operator
+                    .copy(&old_key, &new_key)
+                    .await
+                    .map_err(map_opendal_err)?;
+            } else {
+                // 如 FTP 后端同时不支持 rename 与 copy，走流式读取+写入回退
+                stream_copy_remote_object(&self.operator, &old_key, &new_key).await?;
+            }
             self.operator
                 .delete(&old_key)
                 .await
                 .map_err(map_opendal_err)?;
         } else {
-            // S3 目录重命名：递归列出前缀下所有对象逐一 copy + delete
+            // S3 / FTP 等无原子目录改名：递归列出前缀下所有对象逐一 copy(或流式复制) + delete
             let mut lister = self
                 .operator
                 .lister_with(&old_key)
@@ -1119,19 +1127,28 @@ impl VfsEngine {
             while let Some(entry) = lister.try_next().await.map_err(map_opendal_err)? {
                 keys.push((entry.path().to_string(), entry.metadata().mode()));
             }
+            if !self.config.profile.virtual_directories {
+                let _ = self.operator.create_dir(&new_key).await;
+            }
             for (k, mode) in &keys {
                 if let Some(suffix) = k.strip_prefix(&old_key) {
+                    if suffix.is_empty() {
+                        continue;
+                    }
                     let dst = format!("{}{}", new_key, suffix);
                     if *mode == EntryMode::DIR {
                         let _ = self.operator.create_dir(&dst).await;
-                    } else {
+                    } else if can_copy {
                         self.operator.copy(k, &dst).await.map_err(map_opendal_err)?;
+                    } else {
+                        stream_copy_remote_object(&self.operator, k, &dst).await?;
                     }
                 }
             }
             for (k, _) in keys.into_iter().rev() {
                 let _ = self.operator.delete(&k).await;
             }
+            let _ = self.operator.delete(&old_key).await;
         }
 
         self.read_cache.invalidate_path(&old_path);
@@ -1415,6 +1432,48 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// 当底层协议既不支持 `rename` 也不支持 `copy`（如 OpenDAL FTP 后端）时，流式读取并写入目标键
+async fn stream_copy_remote_object(
+    operator: &Operator,
+    src_key: &str,
+    dst_key: &str,
+) -> VfsResult<()> {
+    let meta = operator.stat(src_key).await.map_err(map_opendal_err)?;
+    let total = meta.content_length();
+    if total == 0 {
+        operator
+            .write(dst_key, Vec::<u8>::new())
+            .await
+            .map_err(map_opendal_err)?;
+        return Ok(());
+    }
+    if total <= 4 * 1024 * 1024 {
+        let bytes = operator.read(src_key).await.map_err(map_opendal_err)?;
+        operator
+            .write(dst_key, bytes)
+            .await
+            .map_err(map_opendal_err)?;
+        return Ok(());
+    }
+    let reader = operator.reader(src_key).await.map_err(map_opendal_err)?;
+    let mut stream = reader
+        .into_stream(0..total)
+        .await
+        .map_err(map_opendal_err)?;
+    let mut writer = operator.writer(dst_key).await.map_err(map_opendal_err)?;
+    while let Some(buf) = stream.try_next().await.map_err(map_opendal_err)? {
+        if let Err(err) = writer.write(buf).await {
+            let _ = writer.abort().await;
+            return Err(map_opendal_err(err));
+        }
+    }
+    if let Err(err) = writer.close().await {
+        let _ = writer.abort().await;
+        return Err(map_opendal_err(err));
+    }
+    Ok(())
 }
 
 pub fn map_opendal_err(err: opendal::Error) -> VfsError {

@@ -62,7 +62,8 @@ impl MountProtocolProfile {
                 chunk_size: 1024 * 1024, // 1 MiB
                 read_ahead_chunks: 1,
                 supports_range_read: false,
-                supports_atomic_rename: true,
+                // OpenDAL services-ftp 不提供 rename/copy 能力，VFS 层自动走流式读写+删除回退
+                supports_atomic_rename: false,
                 virtual_directories: false,
                 write_debounce: Duration::from_millis(1500),
                 atomic_save_debounce: Duration::from_millis(4500),

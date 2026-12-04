@@ -365,7 +365,9 @@ impl MountManager {
         Ok(())
     }
 
-    /// 按连接 ID 或挂载点路径查找并卸载（供 CLI `umount` 使用）
+    /// 按连接 ID 或挂载点路径查找并卸载（供 CLI `umount` 使用）：
+    /// - 仅操作当前进程或 `active-mounts.json` 中确认归属 MPFM 的挂载点，绝不盲目卸载无关系统卷
+    /// - 若目标正由另一个存活的 MPFM 进程托管，非 `--force` 时拒绝绕过其写回队列，保护未刷盘数据
     pub async fn unmount_by_id_or_path(&self, id_or_path: &str, force: bool) -> Result<()> {
         let target_conn_id = {
             let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
@@ -384,29 +386,60 @@ impl MountManager {
             return self.unmount_connection(&cid, force).await;
         }
 
-        // 可能是外部进程（如另一个 CLI 实例）挂载的，尝试直接按路径查 active-mounts.json 卸载
-        let path = Path::new(id_or_path);
-        if path.exists() {
-            let backend = resolve_effective_backend(MountBackendKind::Auto);
-            match backend {
-                MountBackendKind::NfsLoopback => {
-                    backend::nfs_loopback::invoke_os_unmount_nfs(path, force)?;
-                }
-                MountBackendKind::Fuse => {
-                    backend::fuse_linux::invoke_os_unmount_fuse(path, force)?;
-                }
-                MountBackendKind::WebDavLoopback => {
-                    backend::webdav_loopback::invoke_os_unmount_webdav(path, force)?;
-                }
-                MountBackendKind::Auto => {}
-            }
-            return Ok(());
+        // 仅在 active-mounts.json 中查找经 MPFM 登记的跨进程挂载记录
+        let state_path = active_mounts_state_path().map_err(|e| Error::new_config(&e))?;
+        self.unmount_external_record_in_state(&state_path, id_or_path, force)
+    }
+
+    fn unmount_external_record_in_state(
+        &self,
+        state_path: &Path,
+        id_or_path: &str,
+        force: bool,
+    ) -> Result<()> {
+        let records = load_state_records(state_path);
+        let needle_path = Path::new(id_or_path);
+        let Some(pos) = records
+            .iter()
+            .position(|r| r.connection_id == id_or_path || r.mount_point == needle_path)
+        else {
+            return Err(Error::new_not_found(&format!(
+                "未找到由 MPFM 管理的活跃挂载: {}（为防止误卸载无关卷，仅允许卸载 MPFM 登记的挂载点）",
+                id_or_path
+            )));
+        };
+
+        let rec = records[pos].clone();
+        let owner_alive = rec.pid != std::process::id() && is_process_alive(rec.pid);
+        if owner_alive && !force {
+            return Err(Error::new_config(&format!(
+                "挂载 {:?} 正由运行中的 MPFM 进程 (PID {}) 管理；为避免绕过写回队列导致数据丢失，请在该应用/托盘中安全弹出，或传入 --force 强制断开",
+                rec.mount_point, rec.pid
+            )));
         }
 
-        Err(Error::new_not_found(&format!(
-            "未找到活跃挂载: {}",
-            id_or_path
-        )))
+        match resolve_effective_backend(rec.backend) {
+            MountBackendKind::NfsLoopback => {
+                backend::nfs_loopback::invoke_os_unmount_nfs(&rec.mount_point, force)?;
+            }
+            MountBackendKind::Fuse => {
+                backend::fuse_linux::invoke_os_unmount_fuse(&rec.mount_point, force)?;
+            }
+            MountBackendKind::WebDavLoopback => {
+                backend::webdav_loopback::invoke_os_unmount_webdav(&rec.mount_point, force)?;
+            }
+            MountBackendKind::Auto => {}
+        }
+        cleanup_empty_mountpoint_dir(&rec.mount_point, rec.created_mount_dir);
+
+        let remaining: Vec<ActiveMountStateRecord> = records
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != pos)
+            .map(|(_, r)| r)
+            .collect();
+        save_state_records(state_path, &remaining);
+        Ok(())
     }
 
     /// 卸载全部活跃挂载（用于退出应用或菜单栏“全部安全弹出”）
@@ -587,10 +620,42 @@ fn is_process_alive(pid: u32) -> bool {
         let err = std::io::Error::last_os_error().raw_os_error();
         err == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
     {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(
+                h_process: *mut std::ffi::c_void,
+                lp_exit_code: *mut u32,
+            ) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        // 未知平台采取保守策略：宁可假设进程存活，也绝不误卸其他实例活跃卷
         let _ = pid;
-        false
+        true
     }
 }
 
@@ -662,5 +727,135 @@ mod tests {
         assert_eq!(remove_chk_files_recursive(tmp.path()), 5);
         assert!(!cache_sub.join("abc.chk").exists());
         assert!(cache_sub.join("keep.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn busy_unmount_keeps_mount_registered_so_force_retry_succeeds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let remote = TempDir::new().unwrap();
+        let mp_dir = TempDir::new().unwrap();
+        let mp = mp_dir.path().join("busy_vol");
+        fs::create_dir(&mp).unwrap();
+
+        let op = opendal::Operator::new(
+            opendal::services::Fs::default().root(&remote.path().to_string_lossy()),
+        )
+        .unwrap()
+        .finish();
+        let vfs = Arc::new(VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "busy-conn".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: true,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: None,
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        ));
+
+        let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
+        let (fl_tx, fl_rx) = tokio::sync::oneshot::channel();
+        let srv_task = tokio::spawn(async move {
+            let _ = sd_rx.await;
+        });
+        let fl_task = tokio::spawn(async move {
+            let _ = fl_rx.await;
+        });
+
+        let force_called = Arc::new(AtomicBool::new(false));
+        let fc = force_called.clone();
+        let unmount_fn = Box::new(move |force: bool| {
+            if !force {
+                Err(Error::new_io("Resource busy"))
+            } else {
+                fc.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let running = RunningMount::new(
+            MountBackendKind::NfsLoopback,
+            mp.clone(),
+            true,
+            Some(41234),
+            sd_tx,
+            fl_tx,
+            unmount_fn,
+            srv_task,
+            fl_task,
+        );
+
+        let mgr = MountManager::new();
+        {
+            let mut guard = mgr.active.lock().unwrap();
+            guard.insert(
+                "busy-conn".to_string(),
+                ManagedMount {
+                    mount_id: "m-busy".to_string(),
+                    connection_id: "busy-conn".to_string(),
+                    connection_name: "BusyVol".to_string(),
+                    protocol_type: "s3".to_string(),
+                    sub_prefix: "/".to_string(),
+                    read_only: true,
+                    mounted_at: "2026-12-04T00:00:00Z".to_string(),
+                    last_error: None,
+                    vfs,
+                    running,
+                },
+            );
+        }
+
+        // First unmount (force=false) returns busy, mount MUST remain registered
+        assert!(mgr.unmount_connection("busy-conn", false).await.is_err());
+        assert!(
+            mgr.is_mounted("busy-conn"),
+            "mount must stay registered after busy error so retry works"
+        );
+
+        // Second unmount (force=true) succeeds and cleans empty dir
+        mgr.unmount_connection("busy-conn", true).await.unwrap();
+        assert!(force_called.load(Ordering::SeqCst));
+        assert!(!mgr.is_mounted("busy-conn"));
+        assert!(!mp.exists());
+    }
+
+    #[test]
+    fn external_umount_rejects_untracked_paths_and_alive_owner_without_force() {
+        let tmp = TempDir::new().unwrap();
+        let state_file = tmp.path().join("active-mounts.json");
+        let untracked = tmp.path().join("unrelated_dir");
+        fs::create_dir(&untracked).unwrap();
+
+        let mgr = MountManager::new();
+        // Untracked path must be rejected (never blindly unmounted)
+        assert!(mgr
+            .unmount_external_record_in_state(&state_file, &untracked.to_string_lossy(), false)
+            .is_err());
+
+        // Current process PID is alive; simulate another alive owner by recording PID 1 on Unix
+        #[cfg(unix)]
+        {
+            let mp = tmp.path().join("owned_mp");
+            fs::create_dir(&mp).unwrap();
+            let rec = ActiveMountStateRecord {
+                mount_id: "m2".to_string(),
+                connection_id: "conn-owned".to_string(),
+                mount_point: mp.clone(),
+                created_mount_dir: false,
+                backend: MountBackendKind::NfsLoopback,
+                pid: 1, // init/launchd PID is guaranteed alive and != current pid
+                port: Some(12345),
+                mounted_at: "2026-12-04T00:00:00Z".to_string(),
+            };
+            save_state_records(&state_file, &[rec]);
+            let err = mgr
+                .unmount_external_record_in_state(&state_file, "conn-owned", false)
+                .unwrap_err();
+            assert!(err.to_string().contains("PID 1"));
+        }
     }
 }

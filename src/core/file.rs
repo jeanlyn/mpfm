@@ -1250,59 +1250,135 @@ impl FileManager {
             let total_size = metadata.content_length();
             let archive_name = file_path.strip_prefix('/').unwrap_or(file_path);
 
-            let mut stream_opt = if total_size > 0 {
+            // 先将远端文件完整读取到临时缓冲/暂存文件，确保读取完全成功后再写入 ZIP 条目；
+            // 杜绝下载中断或读失败时在 ZIP 中留下同名的 0 字节或损坏条目。
+            const ZIP_MEM_STAGE_LIMIT: u64 = 4 * 1024 * 1024;
+            enum StagedEntry {
+                Empty,
+                Memory(Vec<u8>),
+                TempFile(PathBuf),
+            }
+
+            let staged_res: std::result::Result<StagedEntry, String> = if total_size == 0 {
+                Ok(StagedEntry::Empty)
+            } else {
                 match self.operator.reader(&normalized_path).await {
                     Ok(reader) => match reader.into_stream(0..total_size).await {
-                        Ok(stream) => Some(stream),
-                        Err(e) => {
-                            warn!("创建文件读取流失败 {}: {}", file_path, e);
-                            failed_paths.push(file_path.clone());
-                            continue;
+                        Ok(mut stream) => {
+                            if total_size <= ZIP_MEM_STAGE_LIMIT {
+                                let mut mem = Vec::with_capacity(total_size as usize);
+                                let mut read_err = None;
+                                loop {
+                                    match stream.try_next().await {
+                                        Ok(Some(chunk)) => {
+                                            for slice in chunk {
+                                                mem.extend_from_slice(slice.as_ref());
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            read_err = Some(e.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                                match read_err {
+                                    None => Ok(StagedEntry::Memory(mem)),
+                                    Some(e) => Err(e),
+                                }
+                            } else {
+                                let stage_path = part_path.with_extension(format!(
+                                    "stage.{}.tmp",
+                                    Uuid::new_v4()
+                                ));
+                                let mut stage_res: std::result::Result<(), String> =
+                                    match File::create(&stage_path) {
+                                        Ok(mut stage_file) => {
+                                            let mut err_out = None;
+                                            loop {
+                                                match stream.try_next().await {
+                                                    Ok(Some(chunk)) => {
+                                                        for slice in chunk {
+                                                            if let Err(e) = stage_file
+                                                                .write_all(slice.as_ref())
+                                                            {
+                                                                err_out = Some(e.to_string());
+                                                                break;
+                                                            }
+                                                        }
+                                                        if err_out.is_some() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Ok(None) => break,
+                                                    Err(e) => {
+                                                        err_out = Some(e.to_string());
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            match err_out {
+                                                None => Ok(()),
+                                                Some(e) => Err(e),
+                                            }
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    };
+                                if stage_res.is_err() {
+                                    let _ = std::fs::remove_file(&stage_path);
+                                } else {
+                                    stage_res = Ok(());
+                                }
+                                stage_res.map(|()| StagedEntry::TempFile(stage_path))
+                            }
                         }
+                        Err(e) => Err(format!("创建文件读取流失败: {}", e)),
                     },
-                    Err(e) => {
-                        warn!("打开文件读取器失败 {}: {}", file_path, e);
-                        failed_paths.push(file_path.clone());
-                        continue;
-                    }
+                    Err(e) => Err(format!("打开文件读取器失败: {}", e)),
                 }
-            } else {
-                None
+            };
+
+            let staged = match staged_res {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("批量下载读取文件内容失败（已跳过写入 ZIP）{}: {}", file_path, e);
+                    failed_paths.push(file_path.clone());
+                    continue;
+                }
             };
 
             if let Err(e) = zip.start_file(archive_name, options) {
                 warn!("创建ZIP文件条目失败 {}: {}", archive_name, e);
+                if let StagedEntry::TempFile(p) = staged {
+                    let _ = std::fs::remove_file(p);
+                }
                 failed_paths.push(file_path.clone());
                 continue;
             }
 
-            let mut entry_ok = true;
-            if let Some(stream) = stream_opt.as_mut() {
-                loop {
-                    match stream.try_next().await {
-                        Ok(Some(chunk)) => {
-                            for slice in chunk {
-                                if let Err(e) = zip.write_all(slice.as_ref()) {
-                                    warn!("写入ZIP文件数据失败 {}: {}", archive_name, e);
-                                    entry_ok = false;
-                                    break;
-                                }
-                            }
-                            if !entry_ok {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            warn!("读取文件内容失败 {}: {}", file_path, e);
-                            entry_ok = false;
-                            break;
-                        }
+            let write_ok = match staged {
+                StagedEntry::Empty => true,
+                StagedEntry::Memory(bytes) => match zip.write_all(&bytes) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("写入ZIP文件数据失败 {}: {}", archive_name, e);
+                        false
                     }
+                },
+                StagedEntry::TempFile(stage_path) => {
+                    let ok = match File::open(&stage_path) {
+                        Ok(mut f) => std::io::copy(&mut f, &mut zip).is_ok(),
+                        Err(e) => {
+                            warn!("读取暂存文件失败 {}: {}", archive_name, e);
+                            false
+                        }
+                    };
+                    let _ = std::fs::remove_file(&stage_path);
+                    ok
                 }
-            }
+            };
 
-            if entry_ok {
+            if write_ok {
                 succeeded += 1;
             } else {
                 failed_paths.push(file_path.clone());
@@ -2548,6 +2624,47 @@ mod tests {
         let file = std::fs::File::open(&partial_zip).unwrap();
         let archive = zip::ZipArchive::new(file).unwrap();
         assert_eq!(archive.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_batch_download_omits_failed_read_entries_from_zip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (operator, temp_dir) = create_test_operator().await;
+        operator.write("good.txt", "good content").await.unwrap();
+        operator.write("unreadable.txt", "secret").await.unwrap();
+
+        let unreadable_path = temp_dir.path().join("unreadable.txt");
+        std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+
+        let fm = FileManager::new(operator);
+        let zip_dir = TempDir::new().unwrap();
+        let out_zip = zip_dir.path().join("out.zip");
+        let summary = fm
+            .batch_download_as_zip(
+                &["/good.txt".to_string(), "/unreadable.txt".to_string()],
+                out_zip.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Restore perms so TempDir cleanup succeeds
+        let _ = std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o644));
+
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.failed_paths, vec!["/unreadable.txt".to_string()]);
+
+        let file = std::fs::File::open(&out_zip).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(
+            archive.len(),
+            1,
+            "failed read entry must NEVER appear as a 0-byte file inside the ZIP"
+        );
+        assert_eq!(archive.by_index(0).unwrap().name(), "good.txt");
     }
 
     #[tokio::test]
