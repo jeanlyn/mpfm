@@ -1,0 +1,854 @@
+//! 自研纯 Rust 异步 HTTP/1.1 WebDAV Loopback 后端（RFC 4918）。
+//!
+//! - Windows 默认后端：零 WinFsp SDK 编译依赖，配合系统自带 `net use <Drive>: http://127.0.0.1:<port>/`
+//!   即可在 Windows 资源管理器中映射为本地盘符（如 `M:\`），同时支持 `Range` 断点/流式读与 Office/Explorer 锁令牌。
+//! - 同样可在 macOS (`mount_webdav`) 或调试模式下作为备选后端运行。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use log::{debug, info, warn};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::core::error::{Error, Result};
+use crate::core::mount_config::MountBackendKind;
+use crate::mount::backend::{spawn_background_flusher, RunningMount};
+use crate::mount::vfs::path_norm::{normalize_vfs_path, split_vfs_parent};
+use crate::mount::vfs::{VfsAttr, VfsEngine, VfsError, VfsNodeKind};
+
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+struct HttpRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> std::io::Result<Option<HttpRequest>> {
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let trimmed = request_line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = trimmed.split_whitespace();
+    let method = parts.next().unwrap_or("").to_uppercase();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "WebDAV request body too large",
+        ));
+    }
+
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).await?;
+    }
+
+    Ok(Some(HttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    }))
+}
+
+async fn write_http_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        status,
+        reason,
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        writer.write_all(body).await?;
+    }
+    writer.flush().await
+}
+
+pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    vfs: Arc<VfsEngine>,
+) {
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let req = match read_http_request(&mut reader).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(err) => {
+            debug!("WebDAV 读取请求失败: {}", err);
+            return;
+        }
+    };
+
+    let decoded_path = decode_url_path(&req.target);
+    let vfs_path = match normalize_vfs_path(&decoded_path) {
+        Some(p) => p,
+        None => {
+            let _ = write_http_response(&mut write_half, 400, "Bad Request", &[], b"Invalid path")
+                .await;
+            return;
+        }
+    };
+
+    match req.method.as_str() {
+        "OPTIONS" => {
+            let allow = if vfs.is_read_only() {
+                "OPTIONS, GET, HEAD, PROPFIND"
+            } else {
+                "OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL, MOVE, LOCK, UNLOCK"
+            };
+            let headers = vec![
+                ("DAV", "1, 2".to_string()),
+                ("MS-Author-Via", "DAV".to_string()),
+                ("Allow", allow.to_string()),
+                ("Accept-Ranges", "bytes".to_string()),
+            ];
+            let _ = write_http_response(&mut write_half, 200, "OK", &headers, &[]).await;
+        }
+        "PROPFIND" => {
+            let depth = req
+                .headers
+                .get("depth")
+                .map(|s| s.trim())
+                .unwrap_or("1");
+            let attr = match vfs.getattr_by_path(&vfs_path).await {
+                Ok(a) => a,
+                Err(e) => {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                    return;
+                }
+            };
+
+            let mut xml = String::from(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">",
+            );
+            append_propfind_item(&mut xml, &vfs_path, &attr);
+
+            if attr.kind == VfsNodeKind::Directory && depth != "0" {
+                if let Ok(entries) = vfs.readdir(attr.ino).await {
+                    for entry in entries.iter() {
+                        let child_path = if vfs_path == "/" {
+                            format!("/{}", entry.name)
+                        } else {
+                            format!("{}/{}", vfs_path, entry.name)
+                        };
+                        append_propfind_item(&mut xml, &child_path, &entry.attr);
+                    }
+                }
+            }
+            xml.push_str("</D:multistatus>");
+            let headers = vec![(
+                "Content-Type",
+                "application/xml; charset=utf-8".to_string(),
+            )];
+            let _ = write_http_response(
+                &mut write_half,
+                207,
+                "Multi-Status",
+                &headers,
+                xml.as_bytes(),
+            )
+            .await;
+        }
+        "HEAD" | "GET" => {
+            let attr = match vfs.getattr_by_path(&vfs_path).await {
+                Ok(a) => a,
+                Err(e) => {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                    return;
+                }
+            };
+            if attr.kind == VfsNodeKind::Directory {
+                let _ = write_http_response(&mut write_half, 200, "OK", &[], &[]).await;
+                return;
+            }
+            let total = attr.size;
+            let (start, end, partial) = match req
+                .headers
+                .get("range")
+                .and_then(|r| parse_byte_range(r, total))
+            {
+                Some((s, e)) => (s, e, true),
+                None => (0, total.saturating_sub(1), false),
+            };
+            let len = if total == 0 {
+                0
+            } else {
+                end.saturating_sub(start).saturating_add(1)
+            };
+
+            let mut headers = vec![
+                ("Accept-Ranges", "bytes".to_string()),
+                ("Last-Modified", format_http_date(attr.mtime_secs)),
+            ];
+            if let Some(etag) = &attr.etag {
+                headers.push(("ETag", format!("\"{}\"", etag.trim_matches('"'))));
+            }
+            if partial {
+                headers.push((
+                    "Content-Range",
+                    format!("bytes {}-{}/{}", start, end, total),
+                ));
+            }
+
+            if req.method == "HEAD" || len == 0 {
+                let _ = write_http_response(
+                    &mut write_half,
+                    if partial { 206 } else { 200 },
+                    if partial { "Partial Content" } else { "OK" },
+                    &headers,
+                    &[],
+                )
+                .await;
+                return;
+            }
+
+            // 分块读取响应体，避免大文件一次性撑爆内存
+            let status_line = if partial {
+                "HTTP/1.1 206 Partial Content\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\n"
+            };
+            let mut head = format!(
+                "{}Content-Length: {}\r\nConnection: close\r\n",
+                status_line, len
+            );
+            for (k, v) in &headers {
+                head.push_str(k);
+                head.push_str(": ");
+                head.push_str(v);
+                head.push_str("\r\n");
+            }
+            head.push_str("\r\n");
+            if write_half.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+
+            let mut cur = start;
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk_len = remaining.min(512 * 1024) as u32;
+                match vfs.read(attr.ino, cur, chunk_len).await {
+                    Ok((data, eof)) => {
+                        if data.is_empty() {
+                            break;
+                        }
+                        if write_half.write_all(&data).await.is_err() {
+                            break;
+                        }
+                        cur += data.len() as u64;
+                        remaining = remaining.saturating_sub(data.len() as u64);
+                        if eof {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = write_half.flush().await;
+        }
+        "PUT" => {
+            if vfs.is_read_only() {
+                let _ = write_http_response(&mut write_half, 403, "Forbidden", &[], &[]).await;
+                return;
+            }
+            let (parent_path, name) = split_vfs_parent(&vfs_path);
+            let parent_ino = match vfs.inode_of_path(&parent_path) {
+                Ok(i) => i,
+                Err(_) => {
+                    let _ = write_http_response(&mut write_half, 409, "Conflict", &[], &[]).await;
+                    return;
+                }
+            };
+            let created = match vfs.create_file(parent_ino, &name).await {
+                Ok(a) => a,
+                Err(e) => {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                    return;
+                }
+            };
+            if !req.body.is_empty() {
+                if let Err(e) = vfs.write(created.ino, 0, &req.body).await {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                    return;
+                }
+            }
+            if let Err(e) = vfs.commit(created.ino).await {
+                let (code, reason) = vfs_err_to_http(&e);
+                let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                return;
+            }
+            let _ = write_http_response(&mut write_half, 201, "Created", &[], &[]).await;
+        }
+        "MKCOL" => {
+            if vfs.is_read_only() {
+                let _ = write_http_response(&mut write_half, 403, "Forbidden", &[], &[]).await;
+                return;
+            }
+            let (parent_path, name) = split_vfs_parent(&vfs_path);
+            let parent_ino = match vfs.inode_of_path(&parent_path) {
+                Ok(i) => i,
+                Err(_) => {
+                    let _ = write_http_response(&mut write_half, 409, "Conflict", &[], &[]).await;
+                    return;
+                }
+            };
+            match vfs.mkdir(parent_ino, &name).await {
+                Ok(_) => {
+                    let _ = write_http_response(&mut write_half, 201, "Created", &[], &[]).await;
+                }
+                Err(e) => {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                }
+            }
+        }
+        "DELETE" => {
+            if vfs.is_read_only() {
+                let _ = write_http_response(&mut write_half, 403, "Forbidden", &[], &[]).await;
+                return;
+            }
+            let attr = match vfs.getattr_by_path(&vfs_path).await {
+                Ok(a) => a,
+                Err(e) => {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                    return;
+                }
+            };
+            let (parent_path, name) = split_vfs_parent(&vfs_path);
+            let Ok(parent_ino) = vfs.inode_of_path(&parent_path) else {
+                let _ = write_http_response(&mut write_half, 404, "Not Found", &[], &[]).await;
+                return;
+            };
+            let res = if attr.kind == VfsNodeKind::Directory {
+                vfs.rmdir(parent_ino, &name).await
+            } else {
+                vfs.remove_file(parent_ino, &name).await
+            };
+            match res {
+                Ok(()) => {
+                    let _ = write_http_response(&mut write_half, 204, "No Content", &[], &[]).await;
+                }
+                Err(e) => {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                }
+            }
+        }
+        "MOVE" => {
+            if vfs.is_read_only() {
+                let _ = write_http_response(&mut write_half, 403, "Forbidden", &[], &[]).await;
+                return;
+            }
+            let Some(dest_raw) = req.headers.get("destination") else {
+                let _ = write_http_response(&mut write_half, 400, "Bad Request", &[], &[]).await;
+                return;
+            };
+            let dest_path = extract_destination_path(dest_raw);
+            let Some(dest_norm) = normalize_vfs_path(&dest_path) else {
+                let _ = write_http_response(&mut write_half, 400, "Bad Request", &[], &[]).await;
+                return;
+            };
+            let (from_parent, from_name) = split_vfs_parent(&vfs_path);
+            let (to_parent, to_name) = split_vfs_parent(&dest_norm);
+            let (Ok(fp_ino), Ok(tp_ino)) = (
+                vfs.inode_of_path(&from_parent),
+                vfs.inode_of_path(&to_parent),
+            ) else {
+                let _ = write_http_response(&mut write_half, 409, "Conflict", &[], &[]).await;
+                return;
+            };
+            match vfs.rename(fp_ino, &from_name, tp_ino, &to_name).await {
+                Ok(()) => {
+                    let _ = write_http_response(&mut write_half, 201, "Created", &[], &[]).await;
+                }
+                Err(e) => {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                }
+            }
+        }
+        "LOCK" => {
+            if vfs.is_read_only() {
+                let _ = write_http_response(&mut write_half, 403, "Forbidden", &[], &[]).await;
+                return;
+            }
+            let token = format!("urn:uuid:{}", Uuid::new_v4());
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth><D:timeout>Second-600</D:timeout><D:locktoken><D:href>{}</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>",
+                token
+            );
+            let headers = vec![
+                ("Lock-Token", format!("<{}>", token)),
+                ("Content-Type", "application/xml; charset=utf-8".to_string()),
+            ];
+            let _ = write_http_response(&mut write_half, 200, "OK", &headers, xml.as_bytes()).await;
+        }
+        "UNLOCK" => {
+            let _ = write_http_response(&mut write_half, 204, "No Content", &[], &[]).await;
+        }
+        _ => {
+            let _ =
+                write_http_response(&mut write_half, 405, "Method Not Allowed", &[], &[]).await;
+        }
+    }
+}
+
+fn append_propfind_item(xml: &mut String, vfs_path: &str, attr: &VfsAttr) {
+    let is_dir = attr.kind == VfsNodeKind::Directory;
+    let href = encode_url_path(vfs_path, is_dir);
+    let modified = format_http_date(attr.mtime_secs);
+    xml.push_str("<D:response><D:href>");
+    xml.push_str(&escape_xml(&href));
+    xml.push_str("</D:href><D:propstat><D:prop>");
+    if is_dir {
+        xml.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
+    } else {
+        xml.push_str("<D:resourcetype/>");
+        xml.push_str(&format!(
+            "<D:getcontentlength>{}</D:getcontentlength>",
+            attr.size
+        ));
+    }
+    xml.push_str(&format!("<D:getlastmodified>{}</D:getlastmodified>", modified));
+    if let Some(etag) = &attr.etag {
+        xml.push_str(&format!(
+            "<D:getetag>\"{}\"</D:getetag>",
+            escape_xml(etag.trim_matches('"'))
+        ));
+    }
+    xml.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+}
+
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s_str, e_str) = first.split_once('-')?;
+    if s_str.is_empty() {
+        let suffix: u64 = e_str.parse().ok()?;
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = s_str.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e_str.is_empty() {
+        total - 1
+    } else {
+        e_str.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn format_http_date(unix_secs: u64) -> String {
+    DateTime::<Utc>::from_timestamp(unix_secs as i64, 0)
+        .unwrap_or_else(Utc::now)
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn decode_url_path(target: &str) -> String {
+    let path_only = target.split('?').next().unwrap_or(target);
+    let bytes = path_only.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_url_path(vfs_path: &str, is_dir: bool) -> String {
+    if vfs_path == "/" {
+        return "/".to_string();
+    }
+    let mut out = String::new();
+    for seg in vfs_path.trim_matches('/').split('/') {
+        out.push('/');
+        for b in seg.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    if is_dir && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn extract_destination_path(dest: &str) -> String {
+    let trimmed = dest.trim();
+    if let Some(idx) = trimmed.find("://") {
+        let after_scheme = &trimmed[idx + 3..];
+        if let Some(slash) = after_scheme.find('/') {
+            return decode_url_path(&after_scheme[slash..]);
+        }
+        return "/".to_string();
+    }
+    decode_url_path(trimmed)
+}
+
+fn vfs_err_to_http(err: &VfsError) -> (u16, &'static str) {
+    match err {
+        VfsError::NotFound => (404, "Not Found"),
+        VfsError::ReadOnly | VfsError::PermissionDenied => (403, "Forbidden"),
+        VfsError::AlreadyExists | VfsError::NotEmpty | VfsError::IsDir | VfsError::NotDir => {
+            (409, "Conflict")
+        }
+        VfsError::InvalidInput(_) => (400, "Bad Request"),
+        VfsError::StaleHandle => (410, "Gone"),
+        VfsError::Io(_) => (500, "Internal Server Error"),
+    }
+}
+
+/// Windows 平台检测是否安装了 WinFsp（用于诊断与后续引擎状态展示）
+pub fn detect_winfsp_installed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        hklm.open_subkey("SOFTWARE\\WinFsp").is_ok()
+            || hklm.open_subkey("SOFTWARE\\WOW6432Node\\WinFsp").is_ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Windows 自动挑选一个空闲盘符（优先 M:..Z:）
+#[cfg(target_os = "windows")]
+pub fn pick_free_windows_drive() -> Result<PathBuf> {
+    for letter in b'M'..=b'Z' {
+        let drive = format!("{}:", letter as char);
+        let probe = format!("{}\\", drive);
+        if !Path::new(&probe).exists() {
+            return Ok(PathBuf::from(drive));
+        }
+    }
+    for letter in b'D'..=b'L' {
+        let drive = format!("{}:", letter as char);
+        let probe = format!("{}\\", drive);
+        if !Path::new(&probe).exists() {
+            return Ok(PathBuf::from(drive));
+        }
+    }
+    Err(Error::new_config("没有可用的空闲 Windows 盘符"))
+}
+
+pub async fn start_webdav_loopback_server(
+    vfs: Arc<VfsEngine>,
+) -> Result<(u16, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| Error::new_io(&format!("绑定本地 WebDAV 端口失败: {}", e)))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| Error::new_io(&format!("获取本地 WebDAV 端口失败: {}", e)))?
+        .port();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let task = tokio::spawn(async move {
+        info!("WebDAV Loopback 服务已监听 127.0.0.1:{}", port);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    info!("WebDAV Loopback 服务 (127.0.0.1:{}) 已关闭", port);
+                    break;
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((stream, peer)) => {
+                            if !peer.ip().is_loopback() {
+                                warn!("拒绝非本机环回 WebDAV 连接: {}", peer);
+                                continue;
+                            }
+                            let _ = stream.set_nodelay(true);
+                            let v = vfs.clone();
+                            tokio::spawn(async move {
+                                handle_webdav_stream(stream, v).await;
+                            });
+                        }
+                        Err(err) => {
+                            warn!("WebDAV accept 失败: {}", err);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((port, shutdown_tx, task))
+}
+
+pub async fn mount_webdav_loopback(
+    vfs: Arc<VfsEngine>,
+    mount_point: PathBuf,
+    created_mount_dir: bool,
+) -> Result<RunningMount> {
+    let (port, shutdown_tx, server_task) = start_webdav_loopback_server(vfs.clone()).await?;
+    let flusher_task = spawn_background_flusher(vfs);
+
+    let mount_res = invoke_os_mount_webdav(port, &mount_point);
+    if let Err(err) = mount_res {
+        let _ = shutdown_tx.send(());
+        flusher_task.abort();
+        let _ = server_task.await;
+        return Err(err);
+    }
+
+    let mp_for_unmount = mount_point.clone();
+    let unmount_fn = Box::new(move |force: bool| invoke_os_unmount_webdav(&mp_for_unmount, force));
+
+    Ok(RunningMount::new(
+        MountBackendKind::WebDavLoopback,
+        mount_point,
+        created_mount_dir,
+        Some(port),
+        shutdown_tx,
+        unmount_fn,
+        server_task,
+        flusher_task,
+    ))
+}
+
+fn invoke_os_mount_webdav(port: u16, mount_point: &Path) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        let drive = mount_point
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        let url = format!("http://127.0.0.1:{}/", port);
+        info!("执行 Windows net use: net use {} {}", drive, url);
+        let output = Command::new("net")
+            .args(["use", &drive, &url])
+            .output()
+            .map_err(|e| Error::new_io(&format!("调用 net use 失败: {}", e)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::new_io(&format!(
+                "Windows WebDAV 挂载失败（请确认 WebClient 服务已启动）: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let url = format!("http://127.0.0.1:{}/", port);
+        let mp = mount_point.to_string_lossy().into_owned();
+        let output = Command::new("/sbin/mount_webdav")
+            .args([&url, &mp])
+            .output()
+            .map_err(|e| Error::new_io(&format!("调用 mount_webdav 失败: {}", e)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::new_io(&format!(
+                "mount_webdav 失败: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (port, mount_point);
+        Err(Error::new_config(
+            "当前平台不支持直接挂载 WebDAV 后端，请使用默认 FUSE 后端",
+        ))
+    }
+}
+
+pub fn invoke_os_unmount_webdav(mount_point: &Path, force: bool) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        let drive = mount_point
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        let mut cmd = Command::new("net");
+        cmd.args(["use", &drive, "/delete"]);
+        if force {
+            cmd.arg("/y");
+        }
+        let output = cmd
+            .output()
+            .map_err(|e| Error::new_io(&format!("执行 net use /delete 失败: {}", e)))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(Error::new_io(&format!("卸载盘符 {} 失败: {}", drive, stderr)))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::mount::backend::nfs_loopback::invoke_os_unmount_nfs(mount_point, force)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (mount_point, force);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mount::protocol_profile::MountProtocolProfile;
+    use crate::mount::vfs::VfsConfig;
+    use opendal::services::Fs;
+    use opendal::Operator;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    async fn http_call(vfs: Arc<VfsEngine>, raw_req: &[u8]) -> String {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(handle_webdav_stream(server, vfs));
+        client.write_all(raw_req).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let _ = srv.await;
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn webdav_handles_options_propfind_range_get_and_ro_put_rejection() {
+        let remote = TempDir::new().unwrap();
+        std::fs::write(remote.path().join("中文文档.txt"), b"0123456789ABCDEF").unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let vfs = Arc::new(VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "dav-test".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: true,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 4 * 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: None,
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        ));
+
+        let opt = http_call(vfs.clone(), b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(opt.contains("200 OK"));
+        assert!(opt.contains("MS-Author-Via: DAV"));
+
+        let pf = http_call(
+            vfs.clone(),
+            b"PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\n\r\n",
+        )
+        .await;
+        assert!(pf.contains("207 Multi-Status"));
+        assert!(pf.contains("%E4%B8%AD%E6%96%87%E6%96%87%E6%A1%A3.txt"));
+
+        let get = http_call(
+            vfs.clone(),
+            b"GET /%E4%B8%AD%E6%96%87%E6%96%87%E6%A1%A3.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-15\r\n\r\n",
+        )
+        .await;
+        assert!(get.contains("206 Partial Content"));
+        assert!(get.contains("Content-Range: bytes 10-15/16"));
+        assert!(get.ends_with("ABCDEF"));
+
+        // Read-only rejects PUT with 403 Forbidden
+        let put = http_call(
+            vfs.clone(),
+            b"PUT /new.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ntest",
+        )
+        .await;
+        assert!(put.contains("403 Forbidden"));
+    }
+}

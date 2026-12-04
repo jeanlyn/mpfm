@@ -1,6 +1,8 @@
+pub mod fuse_linux;
 pub mod nfs_loopback;
+pub mod webdav_loopback;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::core::error::Result;
@@ -101,4 +103,38 @@ pub fn spawn_background_flusher(vfs: Arc<VfsEngine>) -> tokio::task::JoinHandle<
             vfs.flush_due().await;
         }
     })
+}
+
+/// 根据有效后端类型分发挂载执行
+pub async fn mount_with_backend(
+    backend: MountBackendKind,
+    vfs: Arc<VfsEngine>,
+    mount_point: PathBuf,
+    created_mount_dir: bool,
+) -> Result<RunningMount> {
+    let effective = resolve_effective_backend(backend);
+    match effective {
+        MountBackendKind::NfsLoopback => {
+            nfs_loopback::mount_nfs_loopback(vfs, mount_point, created_mount_dir).await
+        }
+        MountBackendKind::Fuse => {
+            fuse_linux::mount_fuse_linux(vfs, mount_point, created_mount_dir).await
+        }
+        MountBackendKind::WebDavLoopback => {
+            webdav_loopback::mount_webdav_loopback(vfs, mount_point, created_mount_dir).await
+        }
+        MountBackendKind::Auto => unreachable!(),
+    }
+}
+
+/// 供崩溃恢复清理残留挂载调用的无状态系统卸载函数
+pub fn force_unmount_by_backend(backend: MountBackendKind, mount_point: &Path) -> Result<()> {
+    match resolve_effective_backend(backend) {
+        MountBackendKind::NfsLoopback => nfs_loopback::invoke_os_unmount_nfs(mount_point, true),
+        MountBackendKind::Fuse => fuse_linux::invoke_os_unmount_fuse(mount_point, true),
+        MountBackendKind::WebDavLoopback => {
+            webdav_loopback::invoke_os_unmount_webdav(mount_point, true)
+        }
+        MountBackendKind::Auto => Ok(()),
+    }
 }

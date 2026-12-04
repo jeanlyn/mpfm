@@ -4,5 +4,6 @@ pub mod connection;
 pub mod diagnostics;
 pub mod editor;
 pub mod file;
+pub mod mount;
 pub mod types;
 pub mod utils;
