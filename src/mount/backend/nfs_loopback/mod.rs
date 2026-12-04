@@ -106,12 +106,13 @@ pub async fn mount_nfs_loopback(
 ) -> Result<RunningMount> {
     let read_only = vfs.is_read_only();
     let (port, mount_token, shutdown_tx, server_task) = start_loopback_server(vfs.clone()).await?;
-    let flusher_task = spawn_background_flusher(vfs);
+    let (flusher_stop_tx, flusher_task) = spawn_background_flusher(vfs);
 
     let mount_res = invoke_os_mount_nfs(port, &mount_token, &mount_point, read_only);
     if let Err(err) = mount_res {
         let _ = shutdown_tx.send(());
-        flusher_task.abort();
+        let _ = flusher_stop_tx.send(());
+        let _ = flusher_task.await;
         let _ = server_task.await;
         return Err(err);
     }
@@ -125,6 +126,7 @@ pub async fn mount_nfs_loopback(
         created_mount_dir,
         Some(port),
         shutdown_tx,
+        flusher_stop_tx,
         unmount_fn,
         server_task,
         flusher_task,
@@ -589,6 +591,88 @@ mod tests {
         assert_eq!(
             std::fs::read(remote.path().join("secret.txt")).unwrap(),
             b"do-not-truncate"
+        );
+
+        drop(client);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn nfs3_write_reports_unstable_when_buffered_and_flushes_on_file_sync() {
+        let remote = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
+        std::fs::write(remote.path().join("sync.txt"), b"old").unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let vfs = Arc::new(VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "nfs-write-sync".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: false,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 4 * 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: Some(spool.path().to_path_buf()),
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        ));
+
+        let ctx = Arc::new(NfsContext::new(vfs.clone()));
+        let owner_uid = ctx.uid;
+        let file_attr = vfs.lookup(1, "sync.txt").await.unwrap();
+        let file_fh = ctx.encode_fh(file_attr.ino).to_vec();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(handle_rpc_stream(server, ctx));
+
+        // 1. WRITE with UNSTABLE (0) -> must reply committed=UNSTABLE(0) (not lie about FILE_SYNC)
+        let w_unstable = build_rpc_call_sys(20, NFS_PROGRAM, NFS_VERSION, 7, owner_uid, |w| {
+            w.write_opaque(&file_fh);
+            w.write_u64(0);
+            w.write_u32(4);
+            w.write_u32(0); // UNSTABLE
+            w.write_opaque(b"buf1");
+        });
+        let rep = rpc_roundtrip(&mut client, &w_unstable).await;
+        let mut r = XdrReader::new(&rep);
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        r.skip_opaque_auth().unwrap();
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), NFS3_OK);
+        assert!(!r.read_bool().unwrap()); // pre_op
+        assert!(r.read_bool().unwrap()); // post_op
+        let _ = r.read_fixed(84).unwrap();
+        assert_eq!(r.read_u32().unwrap(), 4);
+        assert_eq!(r.read_u32().unwrap(), 0, "buffered write must reply UNSTABLE(0)");
+
+        // 2. WRITE with FILE_SYNC (2) -> must flush to remote BEFORE replying FILE_SYNC(2)
+        let w_sync = build_rpc_call_sys(21, NFS_PROGRAM, NFS_VERSION, 7, owner_uid, |w| {
+            w.write_opaque(&file_fh);
+            w.write_u64(0);
+            w.write_u32(6);
+            w.write_u32(2); // FILE_SYNC
+            w.write_opaque(b"synced");
+        });
+        let rep2 = rpc_roundtrip(&mut client, &w_sync).await;
+        let mut r = XdrReader::new(&rep2);
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        r.skip_opaque_auth().unwrap();
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), NFS3_OK);
+        assert!(!r.read_bool().unwrap());
+        assert!(r.read_bool().unwrap());
+        let _ = r.read_fixed(84).unwrap();
+        assert_eq!(r.read_u32().unwrap(), 6);
+        assert_eq!(r.read_u32().unwrap(), 2, "FILE_SYNC reply must match flushed remote");
+        assert_eq!(
+            std::fs::read(remote.path().join("sync.txt")).unwrap(),
+            b"synced"
         );
 
         drop(client);

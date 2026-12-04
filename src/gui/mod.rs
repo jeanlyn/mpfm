@@ -376,13 +376,34 @@ fn unmount_all_before_quit() {
     if active.is_empty() {
         return;
     }
-    info!("退出 MPFM 前正在安全弹出 {} 个本地挂载卷...", active.len());
+    info!("退出 MPFM 前正在刷盘并安全弹出 {} 个本地挂载卷...", active.len());
     let _ = tokio_runtime().block_on(async {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            crate::mount::MountManager::global().unmount_all(true),
+        // 先执行优雅卸载（等待所有活跃及待传写回完成，不强制截断上传）
+        let graceful = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::mount::MountManager::global().unmount_all(false),
         )
         .await;
+
+        let need_force = match graceful {
+            Ok(errs) if errs.is_empty() => false,
+            Ok(errs) => {
+                log::warn!("优雅弹出部分挂载未完成（可能正被占用）: {:?}", errs);
+                true
+            }
+            Err(_) => {
+                log::warn!("等待挂载体刷盘超时（15s），未完成上传的修改已持久化保存在本地 spool-manifest.json，重挂后自动恢复");
+                true
+            }
+        };
+
+        if need_force {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                crate::mount::MountManager::global().unmount_all(true),
+            )
+            .await;
+        }
     });
 }
 

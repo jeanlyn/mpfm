@@ -72,7 +72,8 @@ const ACCESS3_EXTEND: u32 = 0x0008;
 const ACCESS3_DELETE: u32 = 0x0010;
 const ACCESS3_EXECUTE: u32 = 0x0020;
 
-// WRITE3 stable_how
+// WRITE3 stable_how (RFC 1813 §3.3.7)
+const UNSTABLE: u32 = 0;
 const FILE_SYNC: u32 = 2;
 
 // FSINFO properties
@@ -462,7 +463,7 @@ async fn handle_nfs_v3(
                 let data = reader.read_opaque()?;
                 Ok((fh, offset, stable, data))
             })();
-            let (fh, offset, _stable, data) = match parsed {
+            let (fh, offset, stable, data) = match parsed {
                 Ok(v) => v,
                 Err(_) => {
                     w.write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS);
@@ -473,11 +474,32 @@ async fn handle_nfs_v3(
             match ctx.decode_fh(fh) {
                 Ok(ino) => match ctx.vfs.write(ino, offset, data).await {
                     Ok((written, attr)) => {
-                        w.write_u32(NFS3_OK);
-                        write_wcc_data(&mut w, ctx, Some(&attr));
-                        w.write_u32(written as u32);
-                        w.write_u32(FILE_SYNC);
-                        w.write_fixed(&ctx.write_verf);
+                        // RFC 1813 §3.3.7 诚实持久化语义：
+                        // - UNSTABLE(0): 写入本地暂存区，诚实回报 UNSTABLE，由内核后续发起 COMMIT 落盘
+                        // - DATA_SYNC(1) / FILE_SYNC(2): 立即同步落盘远端，成功后才回报 FILE_SYNC
+                        if stable == UNSTABLE {
+                            w.write_u32(NFS3_OK);
+                            write_wcc_data(&mut w, ctx, Some(&attr));
+                            w.write_u32(written as u32);
+                            w.write_u32(UNSTABLE);
+                            w.write_fixed(&ctx.write_verf);
+                        } else {
+                            match ctx.vfs.commit(ino).await {
+                                Ok(()) => {
+                                    let post = ctx.vfs.getattr(ino).await.unwrap_or(attr);
+                                    w.write_u32(NFS3_OK);
+                                    write_wcc_data(&mut w, ctx, Some(&post));
+                                    w.write_u32(written as u32);
+                                    w.write_u32(FILE_SYNC);
+                                    w.write_fixed(&ctx.write_verf);
+                                }
+                                Err(e) => {
+                                    let post = ctx.vfs.getattr(ino).await.ok();
+                                    w.write_u32(vfs_err_to_nfs3(&e));
+                                    write_wcc_data(&mut w, ctx, post.as_ref());
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         let post = ctx.vfs.getattr(ino).await.ok();

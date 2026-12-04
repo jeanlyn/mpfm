@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use log::{debug, info, warn};
 use opendal::{ErrorKind, Operator};
-use tokio::sync::Semaphore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 use crate::core::paths::ensure_private_dir;
@@ -17,12 +18,26 @@ use crate::mount::vfs::noise_filter::is_atomic_save_temp_name;
 use crate::mount::vfs::path_norm::{split_vfs_parent, to_opendal_key};
 use crate::mount::vfs::{map_opendal_err, VfsError, VfsResult};
 
+const SPOOL_MANIFEST_FILE: &str = "spool-manifest.json";
+const UPLOAD_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct SpoolMetadata {
     pub size: u64,
     pub mtime_secs: u64,
     pub dirty: bool,
     pub existed_remotely: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedSpoolRecord {
+    vfs_path: String,
+    spool_file_name: String,
+    size: u64,
+    mtime_secs: u64,
+    baseline_etag: Option<String>,
+    existed_remotely: bool,
 }
 
 #[derive(Debug)]
@@ -43,6 +58,7 @@ struct SpoolEntry {
 struct SpoolState {
     entries: HashMap<String, SpoolEntry>,
     conflicts: Vec<MountConflict>,
+    upload_notify: Arc<Notify>,
 }
 
 impl Default for SpoolState {
@@ -50,14 +66,16 @@ impl Default for SpoolState {
         Self {
             entries: HashMap::new(),
             conflicts: Vec::new(),
+            upload_notify: Arc::new(Notify::new()),
         }
     }
 }
 
 /// L3 本地写回暂存队列：
-/// - 支持任意随机写 / truncate（弥合 S3 不支持随机写的语义差异）
-/// - 支持编辑器原子保存（写 `.sb-*` / `*.tmp` -> `rename` 覆盖正式文件）合并为单次上传
-/// - 上传前做 ETag 版本冲突校验，冲突时另存 `.conflict-<ts>` 绝不静默覆盖远端数据
+/// - 持久化 `spool-manifest.json`，崩溃或强退重挂后自动恢复所有未同步本地修改，绝不孤立丢失 `.spool`
+/// - 支持等待进行中的后台上传完成后再刷盘/卸载，杜绝安全弹出腰斩上传
+/// - S3 等支持条件写的后端优先走 `writer_with().if_match(etag)` 原子防覆盖，冲突自动另存副本
+/// - 支持目录改名子树原子迁移，防止子文件写回旧路径
 pub struct WriteBackSpool {
     spool_dir: PathBuf,
     sub_prefix: String,
@@ -75,13 +93,117 @@ impl WriteBackSpool {
     ) -> VfsResult<Self> {
         ensure_private_dir(&spool_dir)
             .map_err(|e| VfsError::Io(format!("创建写回暂存目录失败: {}", e)))?;
-        Ok(Self {
+
+        let mut spool = Self {
             spool_dir,
             sub_prefix,
             write_debounce,
             atomic_save_debounce,
             state: Mutex::new(SpoolState::default()),
-        })
+        };
+        spool.restore_persisted_manifest();
+        Ok(spool)
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.spool_dir.join(SPOOL_MANIFEST_FILE)
+    }
+
+    /// 启动/重挂时从 `spool-manifest.json` 恢复未上传完成的本地暂存文件
+    fn restore_persisted_manifest(&mut self) {
+        let manifest_path = self.manifest_path();
+        let Ok(content) = fs::read_to_string(&manifest_path) else {
+            return;
+        };
+        let Ok(records) = serde_json::from_str::<Vec<PersistedSpoolRecord>>(&content) else {
+            warn!("解析写回暂存清单 {:?} 失败，保留磁盘文件以供排查", manifest_path);
+            return;
+        };
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut restored = 0usize;
+        for rec in records {
+            let local_file = self.spool_dir.join(&rec.spool_file_name);
+            let Ok(meta) = fs::metadata(&local_file) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let actual_size = meta.len();
+            let debounce = self.debounce_for_path(&rec.vfs_path);
+            st.entries.insert(
+                rec.vfs_path,
+                SpoolEntry {
+                    local_file,
+                    size: actual_size,
+                    mtime_secs: rec.mtime_secs,
+                    baseline_etag: rec.baseline_etag,
+                    existed_remotely: rec.existed_remotely,
+                    dirty: true,
+                    uploading: false,
+                    generation: 1,
+                    // 立即到期，重挂后尽快回写恢复
+                    last_write_at: Instant::now()
+                        .checked_sub(debounce)
+                        .unwrap_or_else(Instant::now),
+                    debounce,
+                    last_error: None,
+                },
+            );
+            restored += 1;
+        }
+        if restored > 0 {
+            info!(
+                "从 {:?} 恢复了 {} 个未完成的挂载写回暂存文件",
+                manifest_path, restored
+            );
+        }
+    }
+
+    fn persist_manifest_locked(&self, st: &SpoolState) {
+        let records: Vec<PersistedSpoolRecord> = st
+            .entries
+            .iter()
+            .filter(|(_, e)| e.dirty || e.uploading)
+            .filter_map(|(path, e)| {
+                let file_name = e.local_file.file_name()?.to_str()?.to_string();
+                Some(PersistedSpoolRecord {
+                    vfs_path: path.clone(),
+                    spool_file_name: file_name,
+                    size: e.size,
+                    mtime_secs: e.mtime_secs,
+                    baseline_etag: e.baseline_etag.clone(),
+                    existed_remotely: e.existed_remotely,
+                })
+            })
+            .collect();
+
+        let manifest_path = self.manifest_path();
+        if records.is_empty() {
+            let _ = fs::remove_file(&manifest_path);
+            return;
+        }
+        let Ok(json) = serde_json::to_vec_pretty(&records) else {
+            return;
+        };
+        let tmp = self
+            .spool_dir
+            .join(format!("{}.tmp.{}", SPOOL_MANIFEST_FILE, Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&tmp) {
+            if f.write_all(&json).is_ok() && f.sync_all().is_ok() {
+                drop(f);
+                let _ = fs::rename(&tmp, &manifest_path);
+                return;
+            }
+        }
+        let _ = fs::remove_file(&tmp);
     }
 
     fn debounce_for_path(&self, vfs_path: &str) -> Duration {
@@ -97,7 +219,17 @@ impl WriteBackSpool {
         self.spool_dir.join(format!("{}.spool", Uuid::new_v4()))
     }
 
-    /// 查询某路径是否正处于本地暂存区（供 read / getattr 优先读取本地最新写入）
+    fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+    }
+
     pub fn get_meta(&self, vfs_path: &str) -> Option<SpoolMetadata> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.entries.get(vfs_path).map(|e| SpoolMetadata {
@@ -108,7 +240,6 @@ impl WriteBackSpool {
         })
     }
 
-    /// 列出属于某个父目录且尚未上传到远端的本地暂存子文件（确保 readdir 立即可见新建文件）
     pub fn list_pending_children(&self, parent_dir: &str) -> Vec<(String, SpoolMetadata)> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = Vec::new();
@@ -129,8 +260,12 @@ impl WriteBackSpool {
         out
     }
 
-    /// 从本地暂存文件读取字节（read-your-own-writes）
-    pub fn read_local(&self, vfs_path: &str, offset: u64, size: usize) -> Option<VfsResult<(Vec<u8>, bool)>> {
+    pub fn read_local(
+        &self,
+        vfs_path: &str,
+        offset: u64,
+        size: usize,
+    ) -> Option<VfsResult<(Vec<u8>, bool)>> {
         let (local_file, total_size) = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let entry = st.entries.get(vfs_path)?;
@@ -157,16 +292,17 @@ impl WriteBackSpool {
         }
     }
 
-    /// 在本地暂存区创建新的空文件（不立即打远端，等待写入完成或刷盘）
     pub fn create_new(&self, vfs_path: &str) -> VfsResult<SpoolMetadata> {
         let local_file = self.alloc_spool_file();
-        fs::File::create(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
+        Self::create_private_file(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
         let now = now_unix_secs();
         let debounce = self.debounce_for_path(vfs_path);
 
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(old) = st.entries.remove(vfs_path) {
-            let _ = fs::remove_file(&old.local_file);
+            if !old.uploading {
+                let _ = fs::remove_file(&old.local_file);
+            }
         }
         st.entries.insert(
             vfs_path.to_string(),
@@ -184,6 +320,7 @@ impl WriteBackSpool {
                 last_error: None,
             },
         );
+        self.persist_manifest_locked(&st);
         Ok(SpoolMetadata {
             size: 0,
             mtime_secs: now,
@@ -192,7 +329,6 @@ impl WriteBackSpool {
         })
     }
 
-    /// 确保目标路径在本地暂存区已物化（若为远端已有文件且非全量截断，执行 Copy-on-Write 拉取基准内容）
     pub async fn ensure_materialized(
         &self,
         operator: &Operator,
@@ -221,10 +357,12 @@ impl WriteBackSpool {
                 .await
                 .map_err(map_opendal_err)?
                 .to_vec();
-            fs::write(&local_file, &bytes).map_err(|e| VfsError::Io(e.to_string()))?;
+            let mut f =
+                Self::create_private_file(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
+            f.write_all(&bytes).map_err(|e| VfsError::Io(e.to_string()))?;
             bytes.len() as u64
         } else {
-            fs::File::create(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
+            Self::create_private_file(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
             0
         };
 
@@ -250,10 +388,12 @@ impl WriteBackSpool {
                 last_error: None,
             },
         );
+        if truncate_zero {
+            self.persist_manifest_locked(&st);
+        }
         Ok(())
     }
 
-    /// 对本地暂存文件执行随机偏移写入
     pub fn write_at(&self, vfs_path: &str, offset: u64, data: &[u8]) -> VfsResult<SpoolMetadata> {
         let local_file = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -273,24 +413,29 @@ impl WriteBackSpool {
 
         let now = now_unix_secs();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = st.entries.get_mut(vfs_path) {
+        let meta = if let Some(entry) = st.entries.get_mut(vfs_path) {
             entry.size = new_len;
             entry.mtime_secs = now;
             entry.dirty = true;
             entry.generation = entry.generation.saturating_add(1);
             entry.last_write_at = Instant::now();
             entry.last_error = None;
-            return Ok(SpoolMetadata {
+            Some(SpoolMetadata {
                 size: entry.size,
                 mtime_secs: entry.mtime_secs,
                 dirty: true,
                 existed_remotely: entry.existed_remotely,
-            });
+            })
+        } else {
+            None
+        };
+        if let Some(m) = meta {
+            self.persist_manifest_locked(&st);
+            return Ok(m);
         }
         Err(VfsError::NotFound)
     }
 
-    /// 截断本地暂存文件大小
     pub fn truncate(&self, vfs_path: &str, new_size: u64) -> VfsResult<SpoolMetadata> {
         let local_file = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -308,26 +453,29 @@ impl WriteBackSpool {
 
         let now = now_unix_secs();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = st.entries.get_mut(vfs_path) {
+        let meta = if let Some(entry) = st.entries.get_mut(vfs_path) {
             entry.size = new_size;
             entry.mtime_secs = now;
             entry.dirty = true;
             entry.generation = entry.generation.saturating_add(1);
             entry.last_write_at = Instant::now();
             entry.last_error = None;
-            return Ok(SpoolMetadata {
+            Some(SpoolMetadata {
                 size: entry.size,
                 mtime_secs: entry.mtime_secs,
                 dirty: true,
                 existed_remotely: entry.existed_remotely,
-            });
+            })
+        } else {
+            None
+        };
+        if let Some(m) = meta {
+            self.persist_manifest_locked(&st);
+            return Ok(m);
         }
         Err(VfsError::NotFound)
     }
 
-    /// 原子保存重命名合并：
-    /// 若 `old_path` 仍在本地暂存区且尚未同步到远端，直接把本地 Spool 迁移到 `new_path`（仅上传一次到最终路径！）。
-    /// 返回 `Ok(true)` 表示已完全在本地合并（无需对远端执行 old_path 的 copy/delete）；`Ok(false)` 表示调用方需执行远端 rename。
     pub fn try_coalesce_rename(
         &self,
         old_path: &str,
@@ -337,12 +485,22 @@ impl WriteBackSpool {
     ) -> bool {
         let new_debounce = self.debounce_for_path(new_path);
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st
+            .entries
+            .get(old_path)
+            .map(|e| e.uploading)
+            .unwrap_or(false)
+        {
+            return false;
+        }
         let Some(mut entry) = st.entries.remove(old_path) else {
             return false;
         };
         let was_local_only = !entry.existed_remotely;
         if let Some(replaced) = st.entries.remove(new_path) {
-            let _ = fs::remove_file(&replaced.local_file);
+            if !replaced.uploading {
+                let _ = fs::remove_file(&replaced.local_file);
+            }
         }
         entry.existed_remotely = target_existed_remotely;
         entry.baseline_etag = target_baseline_etag;
@@ -352,40 +510,97 @@ impl WriteBackSpool {
         entry.debounce = new_debounce;
         entry.last_error = None;
         st.entries.insert(new_path.to_string(), entry);
+        self.persist_manifest_locked(&st);
         was_local_only
     }
 
-    /// 删除某个路径的本地暂存记录（若该文件仅在本地存在返回 `true`，无需远端 delete）
-    pub fn remove_local(&self, vfs_path: &str) -> Option<bool> {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.entries.remove(vfs_path).map(|old| {
-            let _ = fs::remove_file(&old.local_file);
-            !old.existed_remotely
-        })
+    /// 等待指定目录前缀下所有正在上传中的任务完成（用于目录改名前避免写回旧路径）
+    pub async fn wait_subtree_uploads_idle(&self, dir_prefix: &str) {
+        let prefix_slash = if dir_prefix == "/" {
+            "/".to_string()
+        } else {
+            format!("{}/", dir_prefix)
+        };
+        loop {
+            let notify = {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let any_uploading = st.entries.iter().any(|(p, e)| {
+                    e.uploading && (p == dir_prefix || p.starts_with(&prefix_slash))
+                });
+                if !any_uploading {
+                    return;
+                }
+                st.upload_notify.clone()
+            };
+            notify.notified().await;
+        }
     }
 
-    /// 收集所有达到防抖窗口且未在上传中的脏路径
+    /// 目录改名时同步迁移该目录下所有待上传的子暂存文件，避免它们随后写回旧目录
+    pub fn rename_subtree(&self, old_dir: &str, new_dir: &str) -> Vec<String> {
+        let old_prefix = format!("{}/", old_dir);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matching: Vec<String> = st
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            return Vec::new();
+        }
+        let mut moved_new_paths = Vec::with_capacity(matching.len());
+        for old_p in matching {
+            if let Some(mut entry) = st.entries.remove(&old_p) {
+                let suffix = &old_p[old_dir.len()..];
+                let new_p = format!("{}{}", new_dir, suffix);
+                entry.debounce = self.debounce_for_path(&new_p);
+                entry.generation = entry.generation.saturating_add(1);
+                entry.last_write_at = Instant::now();
+                moved_new_paths.push(new_p.clone());
+                st.entries.insert(new_p, entry);
+            }
+        }
+        self.persist_manifest_locked(&st);
+        moved_new_paths
+    }
+
+    pub fn remove_local(&self, vfs_path: &str) -> Option<bool> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let res = st.entries.remove(vfs_path).map(|old| {
+            if !old.uploading {
+                let _ = fs::remove_file(&old.local_file);
+            }
+            !old.existed_remotely
+        });
+        if res.is_some() {
+            self.persist_manifest_locked(&st);
+        }
+        res
+    }
+
     pub fn due_paths(&self) -> Vec<String> {
         let now = Instant::now();
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.entries
             .iter()
-            .filter(|(_, e)| e.dirty && !e.uploading && now.duration_since(e.last_write_at) >= e.debounce)
+            .filter(|(_, e)| {
+                e.dirty && !e.uploading && now.duration_since(e.last_write_at) >= e.debounce
+            })
             .map(|(p, _)| p.clone())
             .collect()
     }
 
-    /// 收集全部未完成上传的脏路径（用于退出前强制刷盘或手动同步）
-    pub fn all_dirty_paths(&self) -> Vec<String> {
+    /// 收集全部未完成（含正在上传中）的路径，确保 `flush_all` 必须等待活跃上传完成
+    pub fn all_pending_or_active_paths(&self) -> Vec<String> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.entries
             .iter()
-            .filter(|(_, e)| e.dirty)
+            .filter(|(_, e)| e.dirty || e.uploading)
             .map(|(p, _)| p.clone())
             .collect()
     }
 
-    /// 重置失败项的错误信息以便立即重试
     pub fn retry_failed(&self) -> Vec<String> {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut paths = Vec::new();
@@ -413,69 +628,118 @@ impl WriteBackSpool {
         (pending, active, failed, st.conflicts.clone())
     }
 
-    /// 将单个路径从本地暂存区上传回写到远端（带 ETag 冲突检测与保护）
+    /// 将单个路径上传回写远端：
+    /// - 若该路径已有后台上传正在进行，**等待该次上传完成**并复核结果（或继续上传更新一代写入），绝不提前返回成功！
     pub async fn flush_path(
         &self,
         operator: &Operator,
         write_sem: &Arc<Semaphore>,
         vfs_path: &str,
     ) -> VfsResult<Option<String>> {
-        let (local_file, generation, baseline_etag, existed_remotely) = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(entry) = st.entries.get_mut(vfs_path) else {
-                return Ok(None);
-            };
-            if !entry.dirty || entry.uploading {
-                return Ok(None);
-            }
-            entry.uploading = true;
-            entry.last_error = None;
-            (
-                entry.local_file.clone(),
-                entry.generation,
-                entry.baseline_etag.clone(),
-                entry.existed_remotely,
-            )
-        };
+        let mut last_etag: Option<String> = None;
 
-        let upload_res = self
-            .upload_spool_file(
-                operator,
-                write_sem,
-                vfs_path,
-                &local_file,
-                baseline_etag.as_deref(),
-                existed_remotely,
-            )
-            .await;
-
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match upload_res {
-            Ok((new_etag, conflict_opt)) => {
-                if let Some(conflict) = conflict_opt {
-                    st.conflicts.push(conflict);
+        loop {
+            let (local_file, generation, baseline_etag, existed_remotely, wait_notify) = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(entry) = st.entries.get_mut(vfs_path) else {
+                    return Ok(last_etag);
+                };
+                if entry.uploading {
+                    // 关键修复：若正在上传，必须等待该上传结束而不是直接返回 Ok！
+                    (
+                        PathBuf::new(),
+                        0,
+                        None,
+                        false,
+                        Some(st.upload_notify.clone()),
+                    )
+                } else if !entry.dirty {
+                    if let Some(err) = &entry.last_error {
+                        return Err(VfsError::Io(err.clone()));
+                    }
+                    return Ok(last_etag);
+                } else {
+                    entry.uploading = true;
+                    entry.last_error = None;
+                    (
+                        entry.local_file.clone(),
+                        entry.generation,
+                        entry.baseline_etag.clone(),
+                        entry.existed_remotely,
+                        None,
+                    )
                 }
-                if let Some(entry) = st.entries.get_mut(vfs_path) {
-                    entry.uploading = false;
-                    entry.existed_remotely = true;
-                    entry.baseline_etag = new_etag.clone();
-                    if entry.generation == generation {
-                        // 上传期间没有新写入：清理本地暂存文件释放磁盘空间
-                        entry.dirty = false;
-                        if let Some(done) = st.entries.remove(vfs_path) {
-                            let _ = fs::remove_file(&done.local_file);
+            };
+
+            if let Some(notify) = wait_notify {
+                notify.notified().await;
+                // 若刚才那次后台上传失败且标记了错误，及时把错误反馈给等待中的 flush/fsync/unmount
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = st.entries.get(vfs_path) {
+                    if !entry.uploading {
+                        if let Some(err) = &entry.last_error {
+                            return Err(VfsError::Io(err.clone()));
                         }
                     }
                 }
-                Ok(new_etag)
+                continue;
             }
-            Err(err) => {
-                if let Some(entry) = st.entries.get_mut(vfs_path) {
-                    entry.uploading = false;
-                    entry.last_error = Some(err.to_string());
-                }
-                Err(err)
+
+            let upload_res = self
+                .upload_spool_file(
+                    operator,
+                    write_sem,
+                    vfs_path,
+                    &local_file,
+                    baseline_etag.as_deref(),
+                    existed_remotely,
+                )
+                .await;
+
+            let (notify, should_continue, out_res) = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let notify = st.upload_notify.clone();
+                let res = match upload_res {
+                    Ok((new_etag, conflict_opt)) => {
+                        if let Some(conflict) = conflict_opt {
+                            st.conflicts.push(conflict);
+                        }
+                        last_etag = new_etag.clone();
+                        let mut need_more = false;
+                        if let Some(entry) = st.entries.get_mut(vfs_path) {
+                            entry.uploading = false;
+                            entry.existed_remotely = true;
+                            entry.baseline_etag = new_etag;
+                            if entry.generation == generation {
+                                entry.dirty = false;
+                                if let Some(done) = st.entries.remove(vfs_path) {
+                                    let _ = fs::remove_file(&done.local_file);
+                                }
+                            } else {
+                                // 上传期间又发生了新的写入，继续再传最新一代
+                                need_more = true;
+                            }
+                        }
+                        self.persist_manifest_locked(&st);
+                        (need_more, Ok(last_etag.clone()))
+                    }
+                    Err(err) => {
+                        if let Some(entry) = st.entries.get_mut(vfs_path) {
+                            entry.uploading = false;
+                            entry.last_error = Some(err.to_string());
+                        }
+                        self.persist_manifest_locked(&st);
+                        (false, Err(err))
+                    }
+                };
+                (notify, res.0, res.1)
+            };
+            notify.notify_waiters();
+
+            if should_continue {
+                continue;
             }
+            return out_res;
         }
     }
 
@@ -484,7 +748,7 @@ impl WriteBackSpool {
         operator: &Operator,
         write_sem: &Arc<Semaphore>,
         vfs_path: &str,
-        local_file: &PathBuf,
+        local_file: &Path,
         baseline_etag: Option<&str>,
         existed_remotely: bool,
     ) -> VfsResult<(Option<String>, Option<MountConflict>)> {
@@ -494,94 +758,215 @@ impl WriteBackSpool {
             .map_err(|_| VfsError::Io("write semaphore closed".into()))?;
 
         let remote_key = to_opendal_key(&self.sub_prefix, vfs_path, false);
-
-        // ETag 冲突检测：仅在打开已有远端文件且记录了基准 ETag 时检查远端是否已被他人修改
-        let mut target_key = remote_key.clone();
-        let mut conflict_record: Option<MountConflict> = None;
-
-        if existed_remotely {
-            if let Some(expected) = baseline_etag {
-                match operator.stat(&remote_key).await {
-                    Ok(remote_meta) => {
-                        if let Some(current_etag) = remote_meta.etag() {
-                            if current_etag != expected {
-                                let conflict_vfs = build_conflict_path(vfs_path);
-                                target_key = to_opendal_key(&self.sub_prefix, &conflict_vfs, false);
-                                warn!(
-                                    "检测到远端版本冲突 {} (期望 ETag={}, 当前={})，已另存为 {}",
-                                    vfs_path, expected, current_etag, conflict_vfs
-                                );
-                                conflict_record = Some(MountConflict {
-                                    remote_path: vfs_path.to_string(),
-                                    conflict_path: conflict_vfs,
-                                    detected_at: Utc::now().to_rfc3339(),
-                                    message: "远端文件已被其他客户端修改，本地更改已另存为冲突副本以避免覆盖".to_string(),
-                                });
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => debug!("冲突检测 stat 失败，继续上传: {}", err),
-                }
-            }
-        }
-
-        // 流式分片写入 OpenDAL，避免大文件一次性全部读入内存
         let file_len = fs::metadata(local_file)
             .map_err(|e| VfsError::Io(e.to_string()))?
             .len();
 
-        if file_len <= 4 * 1024 * 1024 {
-            let bytes = fs::read(local_file).map_err(|e| VfsError::Io(e.to_string()))?;
-            operator
-                .write(&target_key, bytes)
-                .await
-                .map_err(map_opendal_err)?;
-        } else {
-            let mut writer = operator
-                .writer(&target_key)
-                .await
-                .map_err(map_opendal_err)?;
-            let mut f = fs::File::open(local_file).map_err(|e| VfsError::Io(e.to_string()))?;
-            let mut buf = vec![0u8; 1024 * 1024];
-            loop {
-                let n = f.read(&mut buf).map_err(|e| VfsError::Io(e.to_string()))?;
-                if n == 0 {
-                    break;
+        // 1. 优先使用 OpenDAL 原子条件写入 (`writer_with().if_match(etag)`)，消除 S3 stat+write 竞态窗口
+        if existed_remotely {
+            if let Some(expected_etag) = baseline_etag {
+                if operator.info().full_capability().write_with_if_match {
+                    match write_local_file_conditional(
+                        operator,
+                        &remote_key,
+                        local_file,
+                        Some(expected_etag),
+                    )
+                    .await?
+                    {
+                        true => {
+                            let new_etag = operator
+                                .stat(&remote_key)
+                                .await
+                                .ok()
+                                .and_then(|m| m.etag().map(str::to_string));
+                            info!(
+                                "挂载条件写回成功 (if_match): {} ({} bytes)",
+                                remote_key, file_len
+                            );
+                            return Ok((new_etag, None));
+                        }
+                        false => {
+                            // 远端已被他人修改：保存冲突副本，绝不覆盖远端新版本
+                            let (conflict_vfs, conflict_key) =
+                                self.conflict_target(vfs_path);
+                            warn!(
+                                "原子条件写回检测到远端冲突 {} (if_match={})，已另存为 {}",
+                                vfs_path, expected_etag, conflict_vfs
+                            );
+                            write_local_file_unconditional(operator, &conflict_key, local_file)
+                                .await?;
+                            let conflict = MountConflict {
+                                remote_path: vfs_path.to_string(),
+                                conflict_path: conflict_vfs,
+                                detected_at: Utc::now().to_rfc3339(),
+                                message: "远端文件已被其他客户端修改，本地更改已另存为冲突副本以避免覆盖".to_string(),
+                            };
+                            let new_etag = operator
+                                .stat(&conflict_key)
+                                .await
+                                .ok()
+                                .and_then(|m| m.etag().map(str::to_string));
+                            return Ok((new_etag, Some(conflict)));
+                        }
+                    }
+                } else {
+                    // 不支持 if_match 的后端回退到 stat 校验，且非 NotFound 错误必须 fail-closed 中止上传
+                    match operator.stat(&remote_key).await {
+                        Ok(remote_meta) => {
+                            if let Some(current_etag) = remote_meta.etag() {
+                                if current_etag != expected_etag {
+                                    let (conflict_vfs, conflict_key) =
+                                        self.conflict_target(vfs_path);
+                                    warn!(
+                                        "检测到远端版本冲突 {} (期望 ETag={}, 当前={})，已另存为 {}",
+                                        vfs_path, expected_etag, current_etag, conflict_vfs
+                                    );
+                                    write_local_file_unconditional(
+                                        operator,
+                                        &conflict_key,
+                                        local_file,
+                                    )
+                                    .await?;
+                                    let conflict = MountConflict {
+                                        remote_path: vfs_path.to_string(),
+                                        conflict_path: conflict_vfs,
+                                        detected_at: Utc::now().to_rfc3339(),
+                                        message: "远端文件已被其他客户端修改，本地更改已另存为冲突副本以避免覆盖".to_string(),
+                                    };
+                                    let new_etag = operator
+                                        .stat(&conflict_key)
+                                        .await
+                                        .ok()
+                                        .and_then(|m| m.etag().map(str::to_string));
+                                    return Ok((new_etag, Some(conflict)));
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => {
+                            // 关键修复：检查冲突失败时绝不盲目覆盖，返回错误保留在暂存区等待重试
+                            debug!("远端版本校验失败，已中止覆盖上传: {}", err);
+                            return Err(map_opendal_err(err));
+                        }
+                    }
                 }
-                writer
-                    .write(buf[..n].to_vec())
-                    .await
-                    .map_err(map_opendal_err)?;
             }
-            writer.close().await.map_err(map_opendal_err)?;
         }
 
+        // 2. 常规流式上传
+        write_local_file_unconditional(operator, &remote_key, local_file).await?;
         let new_etag = operator
-            .stat(&target_key)
+            .stat(&remote_key)
             .await
             .ok()
             .and_then(|m| m.etag().map(str::to_string));
 
-        info!("挂载写回上传完成: {} ({} bytes)", target_key, file_len);
-        Ok((new_etag, conflict_record))
+        info!("挂载写回上传完成: {} ({} bytes)", remote_key, file_len);
+        Ok((new_etag, None))
     }
 
-    /// 清理暂存区所有临时文件（仅在所有脏数据已确认回写或显式放弃后调用）
-    pub fn cleanup_clean_files(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let done_keys: Vec<String> = st
-            .entries
-            .iter()
-            .filter(|(_, e)| !e.dirty && !e.uploading)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in done_keys {
-            if let Some(old) = st.entries.remove(&k) {
-                let _ = fs::remove_file(&old.local_file);
+    fn conflict_target(&self, vfs_path: &str) -> (String, String) {
+        let conflict_vfs = build_conflict_path(vfs_path);
+        let conflict_key = to_opendal_key(&self.sub_prefix, &conflict_vfs, false);
+        (conflict_vfs, conflict_key)
+    }
+}
+
+async fn write_local_file_conditional(
+    operator: &Operator,
+    remote_key: &str,
+    local_file: &Path,
+    if_match_etag: Option<&str>,
+) -> VfsResult<bool> {
+    let mut builder = operator.writer_with(remote_key);
+    if let Some(etag) = if_match_etag {
+        builder = builder.if_match(etag);
+    }
+    let mut writer = match builder.await {
+        Ok(w) => w,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(map_opendal_err(err)),
+    };
+
+    let write_res: std::result::Result<(), opendal::Error> = async {
+        let mut f = fs::File::open(local_file).map_err(|e| {
+            opendal::Error::new(ErrorKind::Unexpected, "open spool file").set_source(e)
+        })?;
+        let mut buf = vec![0u8; UPLOAD_STREAM_CHUNK_BYTES];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| {
+                opendal::Error::new(ErrorKind::Unexpected, "read spool file").set_source(e)
+            })?;
+            if n == 0 {
+                break;
             }
+            writer.write(buf[..n].to_vec()).await?;
+        }
+        writer.close().await?;
+        Ok(())
+    }
+    .await;
+
+    match write_res {
+        Ok(()) => Ok(true),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+            ) =>
+        {
+            let _ = writer.abort().await;
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = writer.abort().await;
+            Err(map_opendal_err(err))
         }
     }
+}
+
+async fn write_local_file_unconditional(
+    operator: &Operator,
+    remote_key: &str,
+    local_file: &Path,
+) -> VfsResult<()> {
+    let file_len = fs::metadata(local_file)
+        .map_err(|e| VfsError::Io(e.to_string()))?
+        .len();
+    if file_len <= 4 * 1024 * 1024 {
+        let bytes = fs::read(local_file).map_err(|e| VfsError::Io(e.to_string()))?;
+        operator
+            .write(remote_key, bytes)
+            .await
+            .map_err(map_opendal_err)?;
+    } else {
+        let mut writer = operator.writer(remote_key).await.map_err(map_opendal_err)?;
+        let mut f = fs::File::open(local_file).map_err(|e| VfsError::Io(e.to_string()))?;
+        let mut buf = vec![0u8; UPLOAD_STREAM_CHUNK_BYTES];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| VfsError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            if let Err(err) = writer.write(buf[..n].to_vec()).await {
+                let _ = writer.abort().await;
+                return Err(map_opendal_err(err));
+            }
+        }
+        if let Err(err) = writer.close().await {
+            let _ = writer.abort().await;
+            return Err(map_opendal_err(err));
+        }
+    }
+    Ok(())
 }
 
 pub fn build_conflict_path(vfs_path: &str) -> String {
@@ -628,7 +1013,6 @@ mod tests {
         )
         .unwrap();
 
-        // Editor writes temp file `.sb-1234` then renames to `/report.txt`
         spool.create_new("/.sb-1234").unwrap();
         spool.write_at("/.sb-1234", 0, b"final content").unwrap();
         assert!(spool.try_coalesce_rename("/.sb-1234", "/report.txt", None, false));
@@ -640,6 +1024,104 @@ mod tests {
         assert_eq!(
             fs::read(remote.path().join("report.txt")).unwrap(),
             b"final content"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_manifest_recovers_unsynced_spool_files_after_reopen() {
+        let remote = TempDir::new().unwrap();
+        let spool_dir = TempDir::new().unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let write_sem = Arc::new(Semaphore::new(2));
+
+        {
+            let spool = WriteBackSpool::new(
+                spool_dir.path().to_path_buf(),
+                "/".to_string(),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            spool.create_new("/draft.md").unwrap();
+            spool.write_at("/draft.md", 0, b"unsynced edits").unwrap();
+            // Drop without flushing (simulates crash or forced quit)
+        }
+
+        // Reopen same spool directory: pending entry MUST be recovered!
+        let recovered = WriteBackSpool::new(
+            spool_dir.path().to_path_buf(),
+            "/".to_string(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let (pending, _, _, _) = recovered.status_counts();
+        assert_eq!(pending, 1, "reopened spool must recover pending write");
+        assert_eq!(recovered.get_meta("/draft.md").unwrap().size, 14);
+
+        recovered
+            .flush_path(&op, &write_sem, "/draft.md")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(remote.path().join("draft.md")).unwrap(),
+            b"unsynced edits"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_flush_waits_for_active_upload_instead_of_returning_early() {
+        let remote = TempDir::new().unwrap();
+        let spool_dir = TempDir::new().unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        // Semaphore with 1 permit: hold it to simulate an in-flight upload!
+        let write_sem = Arc::new(Semaphore::new(1));
+        let hold = write_sem.clone().acquire_owned().await.unwrap();
+
+        let spool = Arc::new(
+            WriteBackSpool::new(
+                spool_dir.path().to_path_buf(),
+                "/".to_string(),
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+            )
+            .unwrap(),
+        );
+        spool.create_new("/big.bin").unwrap();
+        spool.write_at("/big.bin", 0, b"important payload").unwrap();
+
+        let s1 = spool.clone();
+        let op1 = op.clone();
+        let sem1 = write_sem.clone();
+        let t1 = tokio::spawn(async move { s1.flush_path(&op1, &sem1, "/big.bin").await });
+
+        // Wait until t1 marks entry as uploading
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(spool.status_counts().1, 1);
+
+        let s2 = spool.clone();
+        let op2 = op.clone();
+        let sem2 = write_sem.clone();
+        let t2 = tokio::spawn(async move { s2.flush_path(&op2, &sem2, "/big.bin").await });
+
+        // t2 MUST still be waiting while t1 hasn't finished!
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !t2.is_finished(),
+            "second flush MUST wait for active upload instead of returning Ok prematurely"
+        );
+
+        // Release permit -> both t1 and t2 finish and remote file exists!
+        drop(hold);
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap().unwrap();
+        assert_eq!(
+            fs::read(remote.path().join("big.bin")).unwrap(),
+            b"important payload"
         );
     }
 

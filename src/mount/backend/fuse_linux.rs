@@ -237,8 +237,18 @@ pub async fn dispatch_fuse_request(
             out[0..8].copy_from_slice(&hdr.nodeid.to_ne_bytes());
             Some(build_fuse_reply(hdr.unique, 0, &out))
         }
-        FUSE_RELEASE | FUSE_FLUSH | FUSE_FSYNC => {
-            let _ = vfs.commit(hdr.nodeid).await;
+        FUSE_FLUSH | FUSE_FSYNC => match vfs.commit(hdr.nodeid).await {
+            Ok(()) => Some(build_fuse_reply(hdr.unique, 0, &[])),
+            Err(e) => Some(build_fuse_reply(hdr.unique, -vfs_err_to_linux_errno(&e), &[])),
+        },
+        FUSE_RELEASE => {
+            if let Err(e) = vfs.commit(hdr.nodeid).await {
+                return Some(build_fuse_reply(
+                    hdr.unique,
+                    -vfs_err_to_linux_errno(&e),
+                    &[],
+                ));
+            }
             Some(build_fuse_reply(hdr.unique, 0, &[]))
         }
         FUSE_RELEASEDIR => Some(build_fuse_reply(hdr.unique, 0, &[])),
@@ -554,7 +564,7 @@ mod linux_impl {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let flusher_task = spawn_background_flusher(vfs.clone());
+        let (flusher_stop_tx, flusher_task) = spawn_background_flusher(vfs.clone());
         let rt = tokio::runtime::Handle::current();
 
         let server_task = tokio::task::spawn_blocking(move || {
@@ -600,6 +610,7 @@ mod linux_impl {
             created_mount_dir,
             None,
             shutdown_tx,
+            flusher_stop_tx,
             unmount_fn,
             server_task,
             flusher_task,
@@ -724,5 +735,51 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(i32::from_ne_bytes(acc_rep[4..8].try_into().unwrap()), -30);
+    }
+
+    #[tokio::test]
+    async fn fuse_fsync_propagates_commit_failure_instead_of_returning_ok() {
+        let remote = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let vfs = VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "fuse-fsync-err".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: false,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 4 * 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: Some(spool.path().to_path_buf()),
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        );
+
+        let f = vfs.create_file(ROOT_INODE, "fail.txt").await.unwrap();
+        vfs.write(f.ino, 0, b"data").await.unwrap();
+
+        // Remove the remote root directory so remote upload fails with I/O error
+        std::fs::remove_dir_all(remote.path()).unwrap();
+        // Place a regular file at remote root path so parent creation fails
+        std::fs::write(remote.path(), b"blocker").unwrap();
+
+        let fsync_rep = dispatch_fuse_request(
+            &vfs,
+            &build_fuse_req(FUSE_FSYNC, 9, f.ino, &[0u8; 16]),
+            1000,
+            1000,
+        )
+        .await
+        .unwrap();
+        let err_code = i32::from_ne_bytes(fsync_rep[4..8].try_into().unwrap());
+        assert!(
+            err_code < 0,
+            "FUSE_FSYNC must propagate error on failed commit, got {}",
+            err_code
+        );
     }
 }

@@ -772,12 +772,13 @@ pub async fn mount_webdav_loopback(
 ) -> Result<RunningMount> {
     let (port, secret_token, shutdown_tx, server_task) =
         start_webdav_loopback_server(vfs.clone()).await?;
-    let flusher_task = spawn_background_flusher(vfs);
+    let (flusher_stop_tx, flusher_task) = spawn_background_flusher(vfs);
 
     let mount_res = invoke_os_mount_webdav(port, &secret_token, &mount_point);
     if let Err(err) = mount_res {
         let _ = shutdown_tx.send(());
-        flusher_task.abort();
+        let _ = flusher_stop_tx.send(());
+        let _ = flusher_task.await;
         let _ = server_task.await;
         return Err(err);
     }
@@ -791,6 +792,7 @@ pub async fn mount_webdav_loopback(
         created_mount_dir,
         Some(port),
         shutdown_tx,
+        flusher_stop_tx,
         unmount_fn,
         server_task,
         flusher_task,

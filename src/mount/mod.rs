@@ -343,8 +343,13 @@ impl MountManager {
         let mp = managed.running.mount_point.clone();
         let created_dir = managed.running.created_mount_dir;
 
-        // 2. 卸载操作系统挂载点并停止后台服务端
-        if let Err(err) = managed.running.unmount_and_stop(force).await {
+        // 2. 卸载操作系统挂载点并停止后台服务端；若非强制卸载遇 busy，放回活跃表以支持后续重试/强制弹出！
+        let mut managed = managed;
+        if let Err(err) = managed.running.try_unmount_and_stop(force).await {
+            if !force {
+                let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+                guard.insert(connection_id.to_string(), managed);
+            }
             return Err(err);
         }
 

@@ -916,7 +916,8 @@ impl VfsEngine {
         Ok(attr)
     }
 
-    /// NFSv3 COMMIT / FUSE flush / release：将单个脏文件立即回写远端
+    /// NFSv3 COMMIT / FILE_SYNC / FUSE FLUSH & FSYNC：
+    /// 诚实持久化语义——必须将脏数据真正落盘远端并返回实际结果，绝不误报成功
     pub async fn commit(&self, ino: u64) -> VfsResult<()> {
         if self.config.read_only {
             return Ok(());
@@ -926,11 +927,6 @@ impl VfsEngine {
             return Ok(());
         }
         if let Some(spool) = &self.write_spool {
-            // 原子保存临时文件不因单次 COMMIT 立即上传，留给 debounce 窗口等待随后的 rename 合并
-            let (_, name) = split_vfs_parent(&path);
-            if noise_filter::is_atomic_save_temp_name(&name) {
-                return Ok(());
-            }
             self.flush_single_path(spool, &path).await?;
         }
         Ok(())
@@ -949,12 +945,12 @@ impl VfsEngine {
         }
     }
 
-    /// 强制刷盘所有脏文件（用于卸载前安全排空队列或手动立即同步）
+    /// 强制刷盘所有待传及正在上传中的文件（等待全部活跃上传完成，用于卸载前安全排空队列）
     pub async fn flush_all(&self) -> VfsResult<()> {
         let Some(spool) = &self.write_spool else {
             return Ok(());
         };
-        let all = spool.all_dirty_paths();
+        let all = spool.all_pending_or_active_paths();
         let mut first_err = None;
         for path in all {
             if let Err(err) = self.flush_single_path(spool, &path).await {
@@ -1069,15 +1065,24 @@ impl VfsEngine {
             }
         }
 
-        // 2. 先确保源路径在本地没有未刷盘修改
+        // 2. 先等待并处理暂存区：
+        // - 若源路径是单文件且在暂存区，先刷盘
+        // - 若源路径是目录，先等待子树正在上传的任务结束，并将剩余待上传子暂存文件迁移到新目录路径，防止它们随后写回旧目录！
+        let src_attr = self.getattr_by_path(&old_path).await?;
+        let is_dir = src_attr.kind == VfsNodeKind::Directory;
+
         if let Some(spool) = &self.write_spool {
-            if spool.get_meta(&old_path).is_some() {
+            if is_dir {
+                spool.wait_subtree_uploads_idle(&old_path).await;
+                let moved = spool.rename_subtree(&old_path, &new_path);
+                for p in moved {
+                    self.read_cache.invalidate_path(&p);
+                }
+            } else if spool.get_meta(&old_path).is_some() {
                 self.flush_single_path(spool, &old_path).await?;
             }
         }
 
-        let src_attr = self.getattr_by_path(&old_path).await?;
-        let is_dir = src_attr.kind == VfsNodeKind::Directory;
         let old_key = to_opendal_key(&self.config.sub_prefix, &old_path, is_dir);
         let new_key = to_opendal_key(&self.config.sub_prefix, &new_path, is_dir);
 
@@ -1598,6 +1603,57 @@ mod tests {
         assert_eq!(
             std::fs::read(remote.path().join("notes.txt")).unwrap(),
             b"hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_directory_rename_migrates_pending_child_spool_without_recreating_old_dir() {
+        let remote = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
+        std::fs::create_dir_all(remote.path().join("old_dir")).unwrap();
+        std::fs::write(remote.path().join("old_dir/existing.txt"), b"already-remote").unwrap();
+
+        let op = make_fs_operator(remote.path());
+        let mut profile = MountProtocolProfile::for_test_backend();
+        profile.supports_atomic_rename = false; // exercise S3 copy+delete directory rename branch
+
+        let vfs = VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "s3-dir-rename".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: false,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 4 * 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: Some(spool.path().to_path_buf()),
+                profile,
+            },
+        );
+
+        let old_dir = vfs.lookup(ROOT_INODE, "old_dir").await.unwrap();
+        // Create a pending (not yet uploaded) child file inside old_dir
+        let pending = vfs.create_file(old_dir.ino, "pending.txt").await.unwrap();
+        vfs.write(pending.ino, 0, b"pending-payload").await.unwrap();
+
+        // Rename directory old_dir -> new_dir BEFORE pending.txt flushes
+        vfs.rename(ROOT_INODE, "old_dir", ROOT_INODE, "new_dir")
+            .await
+            .unwrap();
+        vfs.flush_all().await.unwrap();
+
+        assert!(
+            !remote.path().join("old_dir/pending.txt").exists(),
+            "pending child MUST NOT be uploaded back into old_dir"
+        );
+        assert_eq!(
+            std::fs::read(remote.path().join("new_dir/existing.txt")).unwrap(),
+            b"already-remote"
+        );
+        assert_eq!(
+            std::fs::read(remote.path().join("new_dir/pending.txt")).unwrap(),
+            b"pending-payload"
         );
     }
 }

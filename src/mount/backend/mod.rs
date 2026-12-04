@@ -15,18 +15,21 @@ pub struct RunningMount {
     pub created_mount_dir: bool,
     pub local_port: Option<u16>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    flusher_stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     unmount_fn: Box<dyn Fn(bool) -> Result<()> + Send + Sync>,
     server_task: Option<tokio::task::JoinHandle<()>>,
     flusher_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningMount {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: MountBackendKind,
         mount_point: PathBuf,
         created_mount_dir: bool,
         local_port: Option<u16>,
         shutdown_tx: tokio::sync::oneshot::Sender<()>,
+        flusher_stop_tx: tokio::sync::oneshot::Sender<()>,
         unmount_fn: Box<dyn Fn(bool) -> Result<()> + Send + Sync>,
         server_task: tokio::task::JoinHandle<()>,
         flusher_task: tokio::task::JoinHandle<()>,
@@ -37,6 +40,7 @@ impl RunningMount {
             created_mount_dir,
             local_port,
             shutdown_tx: Some(shutdown_tx),
+            flusher_stop_tx: Some(flusher_stop_tx),
             unmount_fn,
             server_task: Some(server_task),
             flusher_task: Some(flusher_task),
@@ -50,8 +54,9 @@ impl RunningMount {
             .unwrap_or(false)
     }
 
-    /// 执行操作系统卸载并关闭后台服务；调用前应由上层先完成 `vfs.flush_all()`
-    pub async fn unmount_and_stop(mut self, force: bool) -> Result<()> {
+    /// 尝试执行操作系统卸载并在成功后优雅关闭后台服务（绝不 abort 正在进行的上传任务）；
+    /// 若非强制卸载返回 busy 错误，保持挂载句柄与服务端存活，允许上层继续重试或强制弹出！
+    pub async fn try_unmount_and_stop(&mut self, force: bool) -> Result<()> {
         let unmount_res = (self.unmount_fn)(force);
         if unmount_res.is_err() && !force {
             return unmount_res;
@@ -59,8 +64,11 @@ impl RunningMount {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.flusher_stop_tx.take() {
+            let _ = tx.send(());
+        }
         if let Some(t) = self.flusher_task.take() {
-            t.abort();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
         }
         if let Some(t) = self.server_task.take() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
@@ -94,15 +102,26 @@ pub fn resolve_effective_backend(requested: MountBackendKind) -> MountBackendKin
     }
 }
 
-/// 启动后台写回定期刷盘协程（每 300ms 刷盘到期脏文件）
-pub fn spawn_background_flusher(vfs: Arc<VfsEngine>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+/// 启动可优雅退出的后台写回定期刷盘协程（每 300ms 刷盘到期脏文件，收到停止信号后等待当前上传结束退出）
+pub fn spawn_background_flusher(
+    vfs: Arc<VfsEngine>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(300));
         loop {
-            interval.tick().await;
-            vfs.flush_due().await;
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = interval.tick() => {
+                    vfs.flush_due().await;
+                }
+            }
         }
-    })
+    });
+    (stop_tx, handle)
 }
 
 /// 根据有效后端类型分发挂载执行
