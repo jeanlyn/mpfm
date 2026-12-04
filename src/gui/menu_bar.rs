@@ -6,6 +6,7 @@ use log::{info, warn};
 
 use crate::commands::editor::EditSessionResult;
 use crate::commands::types::ConnectionInfo;
+use crate::mount::types::{ActiveMountInfo, MountStatus};
 
 use super::actions::*;
 use super::i18n::{Lang, Strings};
@@ -20,6 +21,7 @@ pub struct MenuBarSnapshot {
     pub connections: Vec<ConnectionInfo>,
     pub groups: Vec<DirectoryGroup>,
     pub active_sessions: Vec<EditSessionResult>,
+    pub active_mounts: Vec<ActiveMountInfo>,
     pub transfer_summary: Option<String>,
     pub transfer_percent: Option<u8>,
     pub has_active_transfer: bool,
@@ -141,12 +143,52 @@ pub fn install_app_menus(cx: &mut App) {
         MenuItem::action(s.pick("复制当前路径", "Copy Current Path"), CopyCurrentPath),
     ]);
 
+    let mut mount_menu_items: Vec<MenuItem> = snap
+        .active_mounts
+        .iter()
+        .map(|m| {
+            let mode = if m.read_only { "RO" } else { "RW" };
+            let title = format!("● {} [{}]", m.connection_name, mode);
+            MenuItem::submenu(Menu::new(title).items([
+                MenuItem::action(m.mount_point.display().to_string(), NoAction).disabled(true),
+                MenuItem::separator(),
+                MenuItem::action(
+                    s.pick("在 Finder / 文件管理器中打开", "Reveal in File Manager"),
+                    RevealMountAction {
+                        connection_id: m.connection_id.clone(),
+                    },
+                ),
+                MenuItem::action(
+                    s.pick("安全弹出", "Safe Eject"),
+                    UnmountConnectionAction {
+                        connection_id: m.connection_id.clone(),
+                    },
+                ),
+            ]))
+        })
+        .collect();
+    if mount_menu_items.is_empty() {
+        mount_menu_items.push(
+            MenuItem::action(s.pick("暂无已挂载卷", "No mounted volumes"), NoAction)
+                .disabled(true),
+        );
+    } else {
+        mount_menu_items.push(MenuItem::separator());
+        mount_menu_items.push(MenuItem::action(
+            s.pick("全部安全弹出", "Eject All Volumes"),
+            UnmountAllMounts,
+        ));
+    }
+
     let connection_menu = Menu::new(s.pick("连接", "Connection")).items([
         MenuItem::action(s.add_connection(), NewConnection),
         MenuItem::action(s.reload_connections(), ReloadConnections),
         MenuItem::separator(),
         MenuItem::submenu(
             Menu::new(s.pick("快速打开连接", "Quick Open Connection")).items(conn_quick_items),
+        ),
+        MenuItem::submenu(
+            Menu::new(s.pick("本地已挂载卷", "Mounted Volumes")).items(mount_menu_items),
         ),
         MenuItem::separator(),
         MenuItem::action(s.import_connections(), ImportConnections),
@@ -251,6 +293,23 @@ pub fn sync_menus_and_tray(cx: &mut App) {
                 .clone()
                 .unwrap_or_else(|| "MPFM - Transferring...".to_string());
             (title, tip)
+        } else if snap
+            .active_mounts
+            .iter()
+            .any(|m| matches!(m.status, MountStatus::Syncing))
+        {
+            (
+                Some("↑".to_string()),
+                "MPFM - Syncing mounted volumes...".to_string(),
+            )
+        } else if !snap.active_mounts.is_empty() {
+            (
+                None,
+                format!(
+                    "MPFM - {} mounted volume(s)",
+                    snap.active_mounts.len()
+                ),
+            )
         } else {
             (None, "MPFM - Multi-Protocol File Manager".to_string())
         }
@@ -286,10 +345,82 @@ fn build_tray_menu(cx: &mut App) -> Vec<MenuItem> {
         ));
     } else {
         let status = match snap.lang {
-            Lang::Zh => format!("MPFM · 已配置 {} 个连接", snap.connections.len()),
-            Lang::En => format!("MPFM · {} Connections", snap.connections.len()),
+            Lang::Zh => {
+                if snap.active_mounts.is_empty() {
+                    format!("MPFM · 已配置 {} 个连接", snap.connections.len())
+                } else {
+                    format!(
+                        "MPFM · {} 个已挂载 · {} 个连接",
+                        snap.active_mounts.len(),
+                        snap.connections.len()
+                    )
+                }
+            }
+            Lang::En => {
+                if snap.active_mounts.is_empty() {
+                    format!("MPFM · {} Connections", snap.connections.len())
+                } else {
+                    format!(
+                        "MPFM · {} Mounted · {} Connections",
+                        snap.active_mounts.len(),
+                        snap.connections.len()
+                    )
+                }
+            }
         };
         items.push(MenuItem::action(status, NoAction).disabled(true));
+    }
+
+    // 1.5 本地已挂载卷（Mountain Duck 风格顶部快捷区）
+    if !snap.active_mounts.is_empty() {
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action(
+                match snap.lang {
+                    Lang::Zh => format!("已挂载卷 ({})", snap.active_mounts.len()),
+                    Lang::En => format!("Mounted Volumes ({})", snap.active_mounts.len()),
+                },
+                NoAction,
+            )
+            .disabled(true),
+        );
+        for m in &snap.active_mounts {
+            let mode = if m.read_only { "RO" } else { "RW" };
+            let sync_suffix = match m.status {
+                MountStatus::Syncing => " ↑",
+                MountStatus::Degraded | MountStatus::Error => " !",
+                _ => "",
+            };
+            let label = format!("● {} [{}]{}", m.connection_name, mode, sync_suffix);
+            items.push(MenuItem::submenu(Menu::new(label).items([
+                MenuItem::action(m.mount_point.display().to_string(), NoAction).disabled(true),
+                MenuItem::separator(),
+                MenuItem::action(
+                    s.pick("在 Finder / 文件管理器中打开", "Reveal in File Manager"),
+                    RevealMountAction {
+                        connection_id: m.connection_id.clone(),
+                    },
+                ),
+                MenuItem::action(
+                    s.pick("挂载选项...", "Mount Options..."),
+                    OpenMountOptionsAction {
+                        connection_id: m.connection_id.clone(),
+                    },
+                ),
+                MenuItem::action(
+                    s.pick("安全弹出", "Safe Eject"),
+                    UnmountConnectionAction {
+                        connection_id: m.connection_id.clone(),
+                    },
+                ),
+            ])));
+        }
+        if snap.active_mounts.len() > 1 {
+            items.push(MenuItem::action(
+                s.pick("全部安全弹出", "Eject All Volumes"),
+                UnmountAllMounts,
+            ));
+        }
     }
 
     items.push(MenuItem::separator());

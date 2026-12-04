@@ -9,12 +9,14 @@ use gpui_kit::*;
 
 use crate::commands::diagnostics;
 use crate::commands::editor::{self, DetectedEditor};
-use crate::core::paths::app_config_dir;
+use crate::commands::mount as mount_cmd;
+use crate::core::paths::{app_config_dir, default_mount_root};
 use crate::utils::logger::log_file_path;
 use crate::VERSION;
 
 use super::app_view::MpfmApp;
 use super::i18n::{Lang, Strings};
+use super::mount_dialog::format_human_bytes;
 use super::{lucide, spawn_tokio};
 
 impl MpfmApp {
@@ -114,6 +116,14 @@ impl MpfmApp {
             let theme_mode = app_read.settings.theme_mode.clone();
             let close_to_menu_bar = app_read.settings.close_to_menu_bar;
             let auto_check_updates = app_read.settings.auto_check_updates;
+            let mount_cache_max_mb = app_read.settings.mount_cache_max_mb;
+            let mount_root_display = app_read
+                .settings
+                .mount_root_dir
+                .clone()
+                .or_else(|| default_mount_root().ok().map(|p| p.display().to_string()))
+                .unwrap_or_else(|| "~/MPFM".to_string());
+            let mount_disk_cache_used = mount_cmd::total_mount_disk_cache_bytes();
             let available_update = app_read.available_update_version().map(str::to_string);
             let editors = app_read.configured_editors.clone();
             let default_editor_id = app_read.editor_settings.default_editor_id.clone();
@@ -236,6 +246,125 @@ impl MpfmApp {
                                             });
                                         }
                                     }),
+                            ),
+                        )
+                        // 3.2 本地挂载与缓存
+                        .child(
+                            section_block(
+                                st.pick("本地挂载（Finder / 文件管理器）", "Local Mount"),
+                                theme,
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "{}: {} ({})",
+                                        st.pick("默认挂载根目录", "Default Mount Root"),
+                                        mount_root_display,
+                                        st.pick(
+                                            "新建挂载默认只读，防误删远端数据",
+                                            "New mounts default to Read-Only for safety"
+                                        )
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(st.pick("磁盘读缓存上限", "Disk Read Cache Quota")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .children(
+                                                [
+                                                    (1024u64, "1 GB"),
+                                                    (4096u64, "4 GB"),
+                                                    (10240u64, "10 GB"),
+                                                    (20480u64, "20 GB"),
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(i, (mb, label))| {
+                                                    let ent = entity.clone();
+                                                    Button::new(("set-mount-cache", i))
+                                                        .xsmall()
+                                                        .with_variant(if mount_cache_max_mb == mb {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Default
+                                                        })
+                                                        .label(label)
+                                                        .on_click(move |_, _, cx| {
+                                                            ent.update(cx, |app, cx| {
+                                                                app.settings.mount_cache_max_mb =
+                                                                    mb;
+                                                                app.persist_settings();
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "{}: {}",
+                                                st.pick("当前缓存占用", "Current Cache Usage"),
+                                                format_human_bytes(mount_disk_cache_used)
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("set-clear-mount-cache")
+                                            .small()
+                                            .icon(lucide("trash"))
+                                            .label(st.pick("清理读缓存", "Clear Read Cache"))
+                                            .on_click({
+                                                let ent = entity.clone();
+                                                move |_, window, cx| {
+                                                    match mount_cmd::clear_all_mount_read_caches() {
+                                                        Ok(freed) => {
+                                                            ent.update(cx, |app, cx| {
+                                                                let msg = match app.lang {
+                                                                    Lang::Zh => format!(
+                                                                        "已清理本地挂载读缓存（释放 {}）",
+                                                                        format_human_bytes(freed)
+                                                                    ),
+                                                                    Lang::En => format!(
+                                                                        "Cleared mount read cache ({} freed)",
+                                                                        format_human_bytes(freed)
+                                                                    ),
+                                                                };
+                                                                MpfmApp::notify_success(
+                                                                    msg, window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                        Err(err) => {
+                                                            MpfmApp::notify_error(err, window, cx);
+                                                        }
+                                                    }
+                                                }
+                                            }),
+                                    ),
                             ),
                         )
                         // 3.5 软件更新

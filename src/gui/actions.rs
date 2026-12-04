@@ -8,6 +8,8 @@ gpui_kit::actions!(
         OpenSettings,
         ToggleCommandPalette,
         ToggleEditSessions,
+        ToggleMountsPopover,
+        UnmountAllMounts,
         QuitApp,
         ShowMainWindow,
         ToggleSidebar,
@@ -70,4 +72,28 @@ pub struct FinishEditSessionAction {
 #[action(namespace = mpfm, no_json)]
 pub struct ReopenEditSessionAction {
     pub session_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct MountConnectionAction {
+    pub connection_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct UnmountConnectionAction {
+    pub connection_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct RevealMountAction {
+    pub connection_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct OpenMountOptionsAction {
+    pub connection_id: String,
 }

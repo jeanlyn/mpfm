@@ -15,6 +15,7 @@ use crate::commands::config::{
 use crate::commands::connection;
 use crate::commands::editor::{self, DetectedEditor, EditSessionResult};
 use crate::commands::types::ConnectionInfo;
+use crate::mount::types::{ActiveMountInfo, MountStatus};
 
 use super::i18n::{Lang, Strings};
 use super::menu_bar::{sync_menus_and_tray, MenuBarSnapshot};
@@ -36,6 +37,7 @@ pub struct MpfmApp {
     pub configured_editors: Vec<DetectedEditor>,
     pub editor_settings: EditorSettingsV3,
     pub all_active_sessions: Vec<EditSessionResult>,
+    pub active_mounts: Vec<ActiveMountInfo>,
     pub transfer: Option<TransferState>,
     pub batch_conflict: Option<BatchConflictModalState>,
     pub edit_conflict: Option<EditConflictModalState>,
@@ -43,6 +45,7 @@ pub struct MpfmApp {
     pub update_state: AppUpdateState,
     pub update_modal_open: bool,
     pub edit_sessions_popover_open: bool,
+    pub mounts_popover_open: bool,
     pub command_palette_open: bool,
     pub focus_handle: FocusHandle,
     pub command_palette_input: Entity<InputState>,
@@ -225,6 +228,7 @@ impl MpfmApp {
             configured_editors: Vec::new(),
             editor_settings: EditorSettingsV3::default(),
             all_active_sessions: Vec::new(),
+            active_mounts: crate::commands::mount::list_active_mounts(),
             transfer: None,
             batch_conflict: None,
             edit_conflict: None,
@@ -232,6 +236,7 @@ impl MpfmApp {
             update_state: AppUpdateState::Idle,
             update_modal_open: false,
             edit_sessions_popover_open: false,
+            mounts_popover_open: false,
             command_palette_open: false,
             focus_handle,
             command_palette_input,
@@ -243,6 +248,7 @@ impl MpfmApp {
         };
 
         app.load_initial_data(window, cx);
+        app.start_mount_metrics_poller(window, cx);
         app.schedule_startup_update_check(window, cx);
         app
     }
@@ -250,6 +256,7 @@ impl MpfmApp {
     pub fn has_any_overlay_open(&self) -> bool {
         self.command_palette_open
             || self.edit_sessions_popover_open
+            || self.mounts_popover_open
             || self.update_modal_open
             || self.preview.is_some()
             || self.batch_conflict.is_some()
@@ -261,6 +268,7 @@ impl MpfmApp {
         self.command_palette_open = !self.command_palette_open;
         if self.command_palette_open {
             self.edit_sessions_popover_open = false;
+            self.mounts_popover_open = false;
             self.command_palette_input.update(cx, |s, cx| {
                 s.set_value("", window, cx);
                 s.focus(window, cx);
@@ -275,6 +283,7 @@ impl MpfmApp {
         self.edit_sessions_popover_open = !self.edit_sessions_popover_open;
         if self.edit_sessions_popover_open {
             self.command_palette_open = false;
+            self.mounts_popover_open = false;
             self.focus_handle.focus(window, cx);
             // 打开面板时刷新一次最新外部编辑状态（检测是否已保存修改）
             self.refresh_edit_sessions_async(None, window, cx);
@@ -285,6 +294,9 @@ impl MpfmApp {
     pub fn close_top_overlay(&mut self, cx: &mut Context<Self>) {
         if self.command_palette_open {
             self.command_palette_open = false;
+            cx.notify();
+        } else if self.mounts_popover_open {
+            self.mounts_popover_open = false;
             cx.notify();
         } else if self.edit_sessions_popover_open {
             self.edit_sessions_popover_open = false;
@@ -374,10 +386,11 @@ impl MpfmApp {
             if let Ok(resp) = rx_conns.recv().await {
                 if resp.success {
                     let connections = resp.data.unwrap_or_default();
-                    let _ = this.update_in(cx, |app, _window, cx| {
+                    let _ = this.update_in(cx, |app, window, cx| {
                         app.connections = connections;
                         app.load_groups_from_disk();
                         app.sync_menu_bar_snapshot(cx);
+                        app.auto_mount_configured_connections(window, cx);
                         cx.notify();
                     });
                 }
@@ -509,6 +522,7 @@ impl MpfmApp {
             connections: self.connections.clone(),
             groups: self.groups.clone(),
             active_sessions: self.all_active_sessions.clone(),
+            active_mounts: self.active_mounts.clone(),
             transfer_summary,
             transfer_percent,
             has_active_transfer,
@@ -800,6 +814,67 @@ impl MpfmApp {
                                     .max_w(px(210.0))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_edit_sessions_popover(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(!self.active_mounts.is_empty(), |el| {
+                            let count = self.active_mounts.len();
+                            let syncing = self
+                                .active_mounts
+                                .iter()
+                                .any(|m| matches!(m.status, MountStatus::Syncing));
+                            let degraded = self
+                                .active_mounts
+                                .iter()
+                                .any(|m| matches!(m.status, MountStatus::Degraded | MountStatus::Error));
+                            let pill_color = if degraded {
+                                theme.danger
+                            } else if syncing {
+                                theme.warning
+                            } else {
+                                theme.success
+                            };
+                            let label = match self.lang {
+                                Lang::Zh => {
+                                    if syncing {
+                                        format!("{} 已挂载 · 同步中", count)
+                                    } else {
+                                        format!("{} 已挂载", count)
+                                    }
+                                }
+                                Lang::En => {
+                                    if syncing {
+                                        format!("{} Mounted · Syncing", count)
+                                    } else {
+                                        format!("{} Mounted", count)
+                                    }
+                                }
+                            };
+                            let tip = self
+                                .active_mounts
+                                .iter()
+                                .map(|m| {
+                                    format!(
+                                        "{} [{}] → {}",
+                                        m.connection_name,
+                                        if m.read_only { "RO" } else { "RW" },
+                                        m.mount_point.display()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            el.child(
+                                Button::new("titlebar-active-mounts")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(lucide("hard-drive").text_color(pill_color))
+                                    .label(label)
+                                    .tooltip(tip)
+                                    .bg(pill_color.opacity(0.14))
+                                    .text_color(pill_color)
+                                    .rounded_full()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_mounts_popover(window, cx);
                                     })),
                             )
                         })
@@ -2123,6 +2198,7 @@ impl Render for MpfmApp {
         let preview = self.preview.clone();
         let palette_open = self.command_palette_open;
         let edit_popover_open = self.edit_sessions_popover_open;
+        let mounts_popover_open = self.mounts_popover_open;
         let update_modal_open = self.update_modal_open;
 
         div()
@@ -2185,6 +2261,9 @@ impl Render for MpfmApp {
             })
             .when(edit_popover_open, |el| {
                 el.child(self.render_edit_sessions_popover(cx))
+            })
+            .when(mounts_popover_open, |el| {
+                el.child(self.render_mounts_popover(cx))
             })
             .when(palette_open, |el| {
                 el.child(self.render_command_palette_overlay(cx))

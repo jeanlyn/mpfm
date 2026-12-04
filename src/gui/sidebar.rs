@@ -493,6 +493,9 @@ impl MpfmApp {
         let s = Strings(self.lang);
         let active = self.active_tab_id.as_deref() == Some(conn.id.as_str());
         let is_s3 = conn.protocol_type == "s3";
+        let is_fs = conn.protocol_type == "fs";
+        let active_mount = self.active_mount_for(&conn.id).cloned();
+        let is_mounted = active_mount.is_some();
         let current_bucket = conn.config.get("bucket").cloned().unwrap_or_default();
         let (icon_name, icon_color) = protocol_icon_and_color(&conn.protocol_type, theme);
         let bucket_cache = self.s3_buckets.get(&conn.id).cloned();
@@ -504,6 +507,11 @@ impl MpfmApp {
         let conn_id_share = conn.id.clone();
         let conn_id_del = conn.id.clone();
         let conn_id_bucket = conn.id.clone();
+        let conn_id_mount = conn.id.clone();
+        let conn_id_mount_opt = conn.id.clone();
+        let conn_id_unmount = conn.id.clone();
+        let conn_id_reveal = conn.id.clone();
+        let conn_id_copy_mp = conn.id.clone();
         let entity = cx.entity().clone();
 
         let drag_payload = DragConnectionPayload {
@@ -573,9 +581,107 @@ impl MpfmApp {
                         let id_copy = conn_id_copy.clone();
                         let id_share = conn_id_share.clone();
                         let id_del = conn_id_del.clone();
+                        let id_mount = conn_id_mount.clone();
+                        let id_mount_opt = conn_id_mount_opt.clone();
+                        let id_unmount = conn_id_unmount.clone();
+                        let id_reveal = conn_id_reveal.clone();
+                        let id_copy_mp = conn_id_copy_mp.clone();
                         let lang = self.lang;
                         move |menu, _window, _cx| {
                             let st = Strings(lang);
+                            let menu = if is_fs {
+                                menu
+                            } else if is_mounted {
+                                menu.item(
+                                    PopupMenuItem::new(st.pick(
+                                        "在 Finder / 文件管理器中打开",
+                                        "Reveal in File Manager",
+                                    ))
+                                    .icon(lucide("folder-open"))
+                                    .on_click({
+                                        let ent = ent.clone();
+                                        let id = id_reveal.clone();
+                                        move |_, window, cx| {
+                                            ent.update(cx, |app, cx| {
+                                                app.reveal_mount_by_connection(&id, window, cx);
+                                            });
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(st.pick("复制本地挂载路径", "Copy Mount Path"))
+                                        .icon(lucide("copy"))
+                                        .on_click({
+                                            let ent = ent.clone();
+                                            let id = id_copy_mp.clone();
+                                            move |_, window, cx| {
+                                                ent.update(cx, |app, cx| {
+                                                    app.copy_mount_path(&id, window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(st.pick("挂载选项...", "Mount Options..."))
+                                        .icon(lucide("settings"))
+                                        .on_click({
+                                            let ent = ent.clone();
+                                            let id = id_mount_opt.clone();
+                                            move |_, window, cx| {
+                                                ent.update(cx, |app, cx| {
+                                                    app.open_mount_options_dialog(&id, window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(st.pick("安全弹出", "Safe Eject"))
+                                        .icon(lucide("x"))
+                                        .on_click({
+                                            let ent = ent.clone();
+                                            let id = id_unmount.clone();
+                                            move |_, window, cx| {
+                                                ent.update(cx, |app, cx| {
+                                                    app.unmount_connection_flow(
+                                                        &id, false, window, cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                )
+                                .separator()
+                            } else {
+                                menu.item(
+                                    PopupMenuItem::new(st.pick(
+                                        "挂载到本地（默认只读）",
+                                        "Mount Locally (Read-Only)",
+                                    ))
+                                    .icon(lucide("hard-drive"))
+                                    .on_click({
+                                        let ent = ent.clone();
+                                        let id = id_mount.clone();
+                                        move |_, window, cx| {
+                                            ent.update(cx, |app, cx| {
+                                                app.quick_mount_connection(&id, window, cx);
+                                            });
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(st.pick("挂载选项...", "Mount Options..."))
+                                        .icon(lucide("settings"))
+                                        .on_click({
+                                            let ent = ent.clone();
+                                            let id = id_mount_opt.clone();
+                                            move |_, window, cx| {
+                                                ent.update(cx, |app, cx| {
+                                                    app.open_mount_options_dialog(&id, window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .separator()
+                            };
                             menu.item(
                                 PopupMenuItem::new(st.edit_connection())
                                     .icon(lucide("pencil"))
@@ -687,7 +793,50 @@ impl MpfmApp {
                                             .text_color(theme.muted_foreground)
                                             .truncate()
                                             .child(super::app_view::connection_subtitle(&conn)),
-                                    ),
+                                    )
+                                    .when_some(active_mount.as_ref(), |el, m| {
+                                        let dot_color = match m.status {
+                                            crate::mount::types::MountStatus::Syncing => {
+                                                theme.warning
+                                            }
+                                            crate::mount::types::MountStatus::Degraded
+                                            | crate::mount::types::MountStatus::Error => {
+                                                theme.danger
+                                            }
+                                            _ => theme.success,
+                                        };
+                                        let mode_tag = if m.read_only { "RO" } else { "RW" };
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .pt(px(2.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color)
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(dot_color)
+                                                        .flex_shrink_0()
+                                                        .child(mode_tag),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.muted_foreground)
+                                                        .truncate()
+                                                        .child(m.mount_point.display().to_string()),
+                                                ),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -695,6 +844,49 @@ impl MpfmApp {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
+                            .when(!is_fs && is_mounted, |el| {
+                                let cid_rev = conn_id_reveal.clone();
+                                let cid_um = conn_id_unmount.clone();
+                                el.child(
+                                    Button::new(("conn-mount-open", row_key))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("folder-open").text_color(theme.success))
+                                        .tooltip(s.pick(
+                                            "在 Finder / 文件管理器中打开挂载目录",
+                                            "Reveal Mounted Folder",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.reveal_mount_by_connection(&cid_rev, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("conn-mount-eject", row_key))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("x").text_color(theme.muted_foreground))
+                                        .tooltip(s.pick("安全弹出挂载", "Safe Eject"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.unmount_connection_flow(&cid_um, false, window, cx);
+                                        })),
+                                )
+                            })
+                            .when(!is_fs && !is_mounted, |el| {
+                                let cid_m = conn_id_mount.clone();
+                                el.child(
+                                    Button::new(("conn-mount-btn", row_key))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("hard-drive"))
+                                        .tooltip(s.pick(
+                                            "挂载到本地（默认只读）",
+                                            "Mount Locally (Read-Only)",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.quick_mount_connection(&cid_m, window, cx);
+                                        })),
+                                )
+                            })
                             .when(is_s3, |el| {
                                 let expanded =
                                     bucket_cache.as_ref().map(|b| b.expanded).unwrap_or(false);
@@ -1985,6 +2177,18 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_mount_for(&connection_id).is_some() {
+            let s = Strings(self.lang);
+            Self::notify_warning(
+                s.pick(
+                    "该连接当前正在本地挂载中，请先安全弹出后再删除",
+                    "This connection is currently mounted. Please eject it safely before deleting.",
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
         let conn_name = self
             .connection_by_id(&connection_id)
             .map(|c| c.name.clone())

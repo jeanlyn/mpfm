@@ -21,6 +21,14 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    #[serde(default)]
+    pub mount_root_dir: Option<String>,
+    #[serde(default = "default_mount_cache_max_mb")]
+    pub mount_cache_max_mb: u64,
+}
+
+fn default_mount_cache_max_mb() -> u64 {
+    4096
 }
 
 fn default_language() -> String {
@@ -44,6 +52,8 @@ impl Default for AppSettings {
             close_to_menu_bar: true,
             auto_check_updates: true,
             skipped_update_version: None,
+            mount_root_dir: None,
+            mount_cache_max_mb: default_mount_cache_max_mb(),
         }
     }
 }

@@ -4,6 +4,7 @@ pub mod file_manager;
 pub mod i18n;
 pub mod menu_bar;
 pub mod models;
+pub mod mount_dialog;
 pub mod preview;
 pub mod preview_modal;
 pub mod settings_dialog;
@@ -127,6 +128,12 @@ pub fn run_desktop_app() {
 
     // 预热 Tokio 运行时
     let _ = tokio_runtime();
+
+    // 清理上次异常退出遗留的僵尸挂载（仅清理已死 PID 记录且绝不删除非空目录）
+    let cleaned_mounts = crate::mount::MountManager::global().recover_stale_mounts_on_startup();
+    if cleaned_mounts > 0 {
+        info!("启动时已清理 {} 个异常遗留的本地挂载点", cleaned_mounts);
+    }
 
     let initial_settings = load_app_settings_sync();
 
@@ -318,7 +325,8 @@ pub fn open_or_show_main_window(
                 }
             }
             if !quitting {
-                // 未开启驻留菜单栏时，关闭主窗口即退出应用
+                // 未开启驻留菜单栏时，关闭主窗口即退出应用：先安全卸载所有活跃挂载
+                unmount_all_before_quit();
                 if let Some(tray) = cx.try_global::<MpfmTrayHandle>().map(|h| h.0.clone()) {
                     let _ = tray.close(cx);
                 }
@@ -363,11 +371,27 @@ fn dispatch_to_app(
     });
 }
 
+fn unmount_all_before_quit() {
+    let active = crate::mount::MountManager::global().list_active();
+    if active.is_empty() {
+        return;
+    }
+    info!("退出 MPFM 前正在安全弹出 {} 个本地挂载卷...", active.len());
+    let _ = tokio_runtime().block_on(async {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            crate::mount::MountManager::global().unmount_all(true),
+        )
+        .await;
+    });
+}
+
 fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &QuitApp, cx| {
         cx.update_global::<MainWindowState, _>(|state, _| {
             state.quitting = true;
         });
+        unmount_all_before_quit();
         if let Some(tray) = cx.try_global::<MpfmTrayHandle>().map(|h| h.0.clone()) {
             let _ = tray.close(cx);
         }
@@ -407,6 +431,46 @@ fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &ToggleEditSessions, cx| {
         dispatch_to_app(cx, true, |app, window, cx| {
             app.toggle_edit_sessions_popover(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleMountsPopover, cx| {
+        dispatch_to_app(cx, true, |app, window, cx| {
+            app.toggle_mounts_popover(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &UnmountAllMounts, cx| {
+        dispatch_to_app(cx, false, |app, window, cx| {
+            app.unmount_all_mounts_flow(false, window, cx);
+        });
+    });
+
+    cx.on_action(|action: &MountConnectionAction, cx| {
+        let cid = action.connection_id.clone();
+        dispatch_to_app(cx, false, move |app, window, cx| {
+            app.quick_mount_connection(&cid, window, cx);
+        });
+    });
+
+    cx.on_action(|action: &UnmountConnectionAction, cx| {
+        let cid = action.connection_id.clone();
+        dispatch_to_app(cx, false, move |app, window, cx| {
+            app.unmount_connection_flow(&cid, false, window, cx);
+        });
+    });
+
+    cx.on_action(|action: &RevealMountAction, cx| {
+        let cid = action.connection_id.clone();
+        dispatch_to_app(cx, false, move |app, window, cx| {
+            app.reveal_mount_by_connection(&cid, window, cx);
+        });
+    });
+
+    cx.on_action(|action: &OpenMountOptionsAction, cx| {
+        let cid = action.connection_id.clone();
+        dispatch_to_app(cx, true, move |app, window, cx| {
+            app.open_mount_options_dialog(&cid, window, cx);
         });
     });
 
