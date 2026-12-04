@@ -1,8 +1,11 @@
 pub mod inode;
 pub mod noise_filter;
 pub mod path_norm;
+pub mod read_cache;
+pub mod write_spool;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,6 +26,8 @@ use self::path_norm::{
     encode_local_name, join_vfs_child, normalize_nfc, normalize_vfs_path, split_vfs_parent,
     to_opendal_key,
 };
+use self::read_cache::ChunkReadCache;
+use self::write_spool::WriteBackSpool;
 
 /// 跨后端统一 VFS 错误类型（可无损映射到 NFS3ERR / POSIX errno / HTTP WebDAV 状态码）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +133,14 @@ impl VfsAttr {
             etag: None,
         }
     }
+
+    fn version_tag(&self) -> String {
+        if let Some(etag) = &self.etag {
+            etag.clone()
+        } else {
+            format!("{}:{}", self.size, self.mtime_secs)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -158,25 +171,14 @@ struct MetaCache {
 const META_CACHE_MAX_DIRS: usize = 512;
 const META_CACHE_MAX_ATTRS: usize = 50_000;
 const NEGATIVE_CACHE_MAX_ENTRIES: usize = 4_096;
+const DEFAULT_MEM_READ_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct VfsMetricsAtomic {
     pub bytes_read: AtomicU64,
     pub bytes_written: AtomicU64,
-    pub cache_hits: AtomicU64,
-    pub cache_misses: AtomicU64,
-}
-
-impl VfsMetricsAtomic {
-    pub fn snapshot(&self) -> MountMetricsSnapshot {
-        MountMetricsSnapshot {
-            bytes_read: self.bytes_read.load(Ordering::Relaxed),
-            bytes_written: self.bytes_written.load(Ordering::Relaxed),
-            cache_hits: self.cache_hits.load(Ordering::Relaxed),
-            cache_misses: self.cache_misses.load(Ordering::Relaxed),
-            ..Default::default()
-        }
-    }
+    pub meta_cache_hits: AtomicU64,
+    pub meta_cache_misses: AtomicU64,
 }
 
 pub struct VfsConfig {
@@ -185,16 +187,21 @@ pub struct VfsConfig {
     pub read_only: bool,
     pub ignore_os_junk: bool,
     pub dir_cache_ttl: Duration,
+    pub read_cache_max_bytes: u64,
+    pub read_cache_dir: Option<PathBuf>,
+    pub write_spool_dir: Option<PathBuf>,
     pub profile: MountProtocolProfile,
 }
 
-/// 跨平台、多协议统一 VFS 引擎
+/// 跨平台、多协议统一 VFS 引擎（集成 L1 元数据/负缓存 + L2 分块读缓存 + L3 写回暂存）
 pub struct VfsEngine {
     operator: Operator,
     config: VfsConfig,
     inodes: Mutex<InodeTable>,
     meta_cache: Mutex<MetaCache>,
     junk_store: Mutex<EphemeralJunkStore>,
+    read_cache: Arc<ChunkReadCache>,
+    write_spool: Option<Arc<WriteBackSpool>>,
     read_sem: Arc<Semaphore>,
     write_sem: Arc<Semaphore>,
     metrics: Arc<VfsMetricsAtomic>,
@@ -205,10 +212,38 @@ impl VfsEngine {
     pub fn new(operator: Operator, config: VfsConfig) -> Self {
         let read_permits = config.profile.max_read_concurrency.max(1);
         let write_permits = config.profile.max_write_concurrency.max(1);
-        let mounted_at_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let mounted_at_secs = now_unix_secs();
+
+        let read_cache = Arc::new(ChunkReadCache::new(
+            config.profile.chunk_size,
+            DEFAULT_MEM_READ_CACHE_BYTES,
+            config.read_cache_max_bytes,
+            config.profile.read_ahead_chunks,
+            config.profile.supports_range_read,
+            config.read_cache_dir.clone(),
+        ));
+
+        let write_spool = if !config.read_only {
+            let spool_dir = config.write_spool_dir.clone().unwrap_or_else(|| {
+                std::env::temp_dir()
+                    .join("mpfm-mount-spool")
+                    .join(&config.connection_id)
+            });
+            match WriteBackSpool::new(
+                spool_dir,
+                config.sub_prefix.clone(),
+                config.profile.write_debounce,
+                config.profile.atomic_save_debounce,
+            ) {
+                Ok(sp) => Some(Arc::new(sp)),
+                Err(err) => {
+                    warn!("初始化写回暂存区失败: {}", err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         Self {
             operator,
@@ -216,6 +251,8 @@ impl VfsEngine {
             inodes: Mutex::new(InodeTable::new()),
             meta_cache: Mutex::new(MetaCache::default()),
             junk_store: Mutex::new(EphemeralJunkStore::default()),
+            read_cache,
+            write_spool,
             read_sem: Arc::new(Semaphore::new(read_permits)),
             write_sem: Arc::new(Semaphore::new(write_permits)),
             metrics: Arc::new(VfsMetricsAtomic::default()),
@@ -240,7 +277,23 @@ impl VfsEngine {
     }
 
     pub fn metrics_snapshot(&self) -> MountMetricsSnapshot {
-        self.metrics.snapshot()
+        let (rc_hits, rc_misses, disk_bytes) = self.read_cache.stats();
+        let (pending, active, failed, conflicts) = self
+            .write_spool
+            .as_ref()
+            .map(|s| s.status_counts())
+            .unwrap_or_default();
+        MountMetricsSnapshot {
+            bytes_read: self.metrics.bytes_read.load(Ordering::Relaxed),
+            bytes_written: self.metrics.bytes_written.load(Ordering::Relaxed),
+            cache_hits: self.metrics.meta_cache_hits.load(Ordering::Relaxed) + rc_hits,
+            cache_misses: self.metrics.meta_cache_misses.load(Ordering::Relaxed) + rc_misses,
+            disk_cache_bytes: disk_bytes,
+            pending_uploads: pending,
+            active_uploads: active,
+            failed_uploads: failed,
+            conflicts,
+        }
     }
 
     pub fn path_of_inode(&self, ino: u64) -> VfsResult<String> {
@@ -258,7 +311,7 @@ impl VfsEngine {
         Ok(guard.get_or_alloc(&norm))
     }
 
-    /// 获取指定 Inode 属性（优先走 L1 内存缓存，根目录与虚拟标记文件零网络开销）
+    /// 获取指定 Inode 属性（优先走 L3 本地未回写暂存 -> L1 内存缓存 -> 远端）
     pub async fn getattr(&self, ino: u64) -> VfsResult<VfsAttr> {
         if ino == ROOT_INODE {
             return Ok(VfsAttr::dir(
@@ -280,7 +333,7 @@ impl VfsEngine {
         self.getattr_by_path(&path).await
     }
 
-    /// 按 VFS 路径获取属性（支持 OS 噪声拦截、L1 属性缓存、负缓存、OpenDAL 兜底）
+    /// 按 VFS 路径获取属性
     pub async fn getattr_by_path(&self, raw_path: &str) -> VfsResult<VfsAttr> {
         let path = normalize_vfs_path(raw_path)
             .ok_or_else(|| VfsError::InvalidInput(raw_path.to_string()))?;
@@ -304,37 +357,44 @@ impl VfsEngine {
             return self.getattr_ephemeral_junk(&path);
         }
 
+        // 0. 优先读取本地写回暂存区的最新大小与修改时间（Read-Your-Own-Writes）
+        if let Some(spool) = &self.write_spool {
+            if let Some(sm) = spool.get_meta(&path) {
+                let ino = self.alloc_inode(&path);
+                return Ok(VfsAttr::file(ino, sm.size, sm.mtime_secs, false, None));
+            }
+        }
+
         // 1. 查 L1 属性缓存与负缓存
         {
             let mut cache = self.meta_cache.lock().unwrap_or_else(|p| p.into_inner());
             let now = Instant::now();
             if let Some(hit) = cache.attrs.get(&path) {
                 if now.duration_since(hit.cached_at) <= self.config.dir_cache_ttl {
-                    self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(hit.attr.clone());
                 }
                 cache.attrs.remove(&path);
             }
             if let Some(&neg_at) = cache.negative.get(&path) {
                 if now.duration_since(neg_at) <= self.config.profile.negative_cache_ttl {
-                    self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
                     return Err(VfsError::NotFound);
                 }
                 cache.negative.remove(&path);
             }
         }
 
-        // 2. 若父目录已有有效缓存，直接从父目录缓存解析（避免单文件 HEAD 风暴）
+        // 2. 若父目录已有有效缓存但 attr 未命中 => 确认不存在，写入负缓存
         let (parent, _) = split_vfs_parent(&path);
         if self.has_fresh_dir_cache(&parent) {
-            // 父目录刚列过但 attr 缓存里没有 => 确认不存在，写入负缓存
             self.record_negative(&path);
-            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Err(VfsError::NotFound);
         }
 
-        // 3. 穿透到 OpenDAL stat（先尝试文件，再尝试目录前缀）
-        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        // 3. 穿透到 OpenDAL stat
+        self.metrics.meta_cache_misses.fetch_add(1, Ordering::Relaxed);
         let _permit = self
             .read_sem
             .acquire()
@@ -352,7 +412,6 @@ impl VfsEngine {
             Err(err) => return Err(map_opendal_err(err)),
         }
 
-        // 尝试作为目录 stat（兼容 S3 虚拟前缀目录）
         let dir_key = to_opendal_key(&self.config.sub_prefix, &path, true);
         match self.operator.stat(&dir_key).await {
             Ok(meta) if meta.mode() == EntryMode::DIR => {
@@ -363,18 +422,14 @@ impl VfsEngine {
             Ok(_) | Err(_) => {}
         }
 
-        // S3 虚拟目录可能没有显式 `dir/` 占位对象，用 limit(1) 探测是否存在子对象
         if self.config.profile.virtual_directories {
-            match self.operator.lister_with(&dir_key).limit(1).await {
-                Ok(mut lister) => {
-                    if lister.try_next().await.ok().flatten().is_some() {
-                        let ino = self.alloc_inode(&path);
-                        let attr = VfsAttr::dir(ino, self.mounted_at_secs, self.config.read_only);
-                        self.put_attr_cache(&path, attr.clone());
-                        return Ok(attr);
-                    }
+            if let Ok(mut lister) = self.operator.lister_with(&dir_key).limit(1).await {
+                if lister.try_next().await.ok().flatten().is_some() {
+                    let ino = self.alloc_inode(&path);
+                    let attr = VfsAttr::dir(ino, self.mounted_at_secs, self.config.read_only);
+                    self.put_attr_cache(&path, attr.clone());
+                    return Ok(attr);
                 }
-                Err(_) => {}
             }
         }
 
@@ -382,7 +437,7 @@ impl VfsEngine {
         Err(VfsError::NotFound)
     }
 
-    /// 在父目录 Inode 下按名称查找子节点（自动处理 macOS NFD -> NFC 归一化与 OS 噪声过滤）
+    /// 在父目录 Inode 下按名称查找子节点
     pub async fn lookup(&self, parent_ino: u64, name: &str) -> VfsResult<VfsAttr> {
         let parent_path = self.path_of_inode(parent_ino)?;
         if name == "." {
@@ -408,7 +463,13 @@ impl VfsEngine {
             return self.getattr_ephemeral_junk(&child_path);
         }
 
-        // 若父目录尚未缓存，先预热目录（一次 ListObjects 拉齐全部子项属性，杜绝 N+1 HEAD）
+        if let Some(spool) = &self.write_spool {
+            if let Some(sm) = spool.get_meta(&child_path) {
+                let ino = self.alloc_inode(&child_path);
+                return Ok(VfsAttr::file(ino, sm.size, sm.mtime_secs, false, None));
+            }
+        }
+
         if !self.has_fresh_dir_cache(&parent_path) && !self.has_fresh_attr_or_negative(&child_path)
         {
             let _ = self.readdir(parent_ino).await;
@@ -417,30 +478,75 @@ impl VfsEngine {
         self.getattr_by_path(&child_path).await
     }
 
-    /// 列出目录内容（一次 OpenDAL list_with 拉齐完整元数据并批量回填 L1 属性缓存）
+    /// 列出目录内容（融合远端列表 + 本地未上传暂存条目，批量回填 L1 缓存）
     pub async fn readdir(&self, dir_ino: u64) -> VfsResult<Arc<Vec<VfsDirEntry>>> {
         let dir_path = self.path_of_inode(dir_ino)?;
 
-        // 1. 命中目录缓存直接返回
-        {
+        // 检查缓存命中（若有本地暂存脏子项，动态叠加最新大小/新建条目）
+        let cached_opt = {
             let mut cache = self.meta_cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(hit) = cache.dirs.get(&dir_path) {
                 if Instant::now().duration_since(hit.cached_at) <= self.config.dir_cache_ttl {
-                    self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(hit.entries.clone());
+                    self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    Some(hit.entries.clone())
+                } else {
+                    cache.dirs.remove(&dir_path);
+                    None
                 }
-                cache.dirs.remove(&dir_path);
+            } else {
+                None
+            }
+        };
+
+        let base_entries = if let Some(cached) = cached_opt {
+            cached
+        } else {
+            self.fetch_remote_readdir(&dir_path).await?
+        };
+
+        // 叠加 L3 本地写回暂存中的新建/已修改文件，保证 Finder 立即可见
+        if let Some(spool) = &self.write_spool {
+            let pending = spool.list_pending_children(&dir_path);
+            if !pending.is_empty() {
+                let mut merged: Vec<VfsDirEntry> = (*base_entries).clone();
+                let mut idx_by_name: HashMap<String, usize> = merged
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.name.clone(), i))
+                    .collect();
+                for (name, sm) in pending {
+                    if let Some(child_path) = join_vfs_child(&dir_path, &name) {
+                        let ino = self.alloc_inode(&child_path);
+                        let attr = VfsAttr::file(ino, sm.size, sm.mtime_secs, false, None);
+                        let display_name = encode_local_name(&name);
+                        if let Some(&idx) = idx_by_name.get(&display_name) {
+                            merged[idx].attr = attr;
+                        } else {
+                            idx_by_name.insert(display_name.clone(), merged.len());
+                            merged.push(VfsDirEntry {
+                                name: display_name,
+                                attr,
+                            });
+                        }
+                    }
+                }
+                merged.sort_by(|a, b| a.name.cmp(&b.name));
+                return Ok(Arc::new(merged));
             }
         }
 
-        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        Ok(base_entries)
+    }
+
+    async fn fetch_remote_readdir(&self, dir_path: &str) -> VfsResult<Arc<Vec<VfsDirEntry>>> {
+        self.metrics.meta_cache_misses.fetch_add(1, Ordering::Relaxed);
         let _permit = self
             .read_sem
             .acquire()
             .await
             .map_err(|_| VfsError::Io("read semaphore closed".into()))?;
 
-        let list_key = to_opendal_key(&self.config.sub_prefix, &dir_path, true);
+        let list_key = to_opendal_key(&self.config.sub_prefix, dir_path, true);
         let list_has_size = self.operator.info().full_capability().list_has_content_length;
         let mut lister = self
             .operator
@@ -467,7 +573,7 @@ impl VfsEngine {
                 continue;
             }
 
-            let Some(child_vfs_path) = join_vfs_child(&dir_path, &nfc_name) else {
+            let Some(child_vfs_path) = join_vfs_child(dir_path, &nfc_name) else {
                 continue;
             };
             let meta = entry.metadata();
@@ -482,7 +588,6 @@ impl VfsEngine {
             let display_name = encode_local_name(&nfc_name);
 
             if let Some(&idx) = seen.get(&display_name) {
-                // 若对象存储同时返回了同名目录和空占位对象，优先保留目录
                 if attr.kind == VfsNodeKind::Directory {
                     entries[idx].attr = attr.clone();
                     attr_updates.push((child_vfs_path, attr));
@@ -497,7 +602,6 @@ impl VfsEngine {
             });
         }
 
-        // 根目录虚拟暴露 .metadata_never_index 阻止 macOS Spotlight 扫桶
         if dir_path == "/" && self.config.ignore_os_junk {
             entries.push(VfsDirEntry {
                 name: ".metadata_never_index".to_string(),
@@ -514,7 +618,6 @@ impl VfsEngine {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let entries_arc = Arc::new(entries);
 
-        // 批量写入 L1 目录与属性缓存
         {
             let mut cache = self.meta_cache.lock().unwrap_or_else(|p| p.into_inner());
             let now = Instant::now();
@@ -535,7 +638,7 @@ impl VfsEngine {
                 );
             }
             cache.dirs.insert(
-                dir_path,
+                dir_path.to_string(),
                 CachedDirListing {
                     entries: entries_arc.clone(),
                     cached_at: now,
@@ -546,7 +649,7 @@ impl VfsEngine {
         Ok(entries_arc)
     }
 
-    /// 按偏移读取文件字节（基础路径，将在 Feature 3 中升级为 L2 分块缓存 + 预读 + 磁盘 LRU）
+    /// 按偏移读取文件字节（优先 L3 本地暂存 -> L2 分块缓存 + 预读 + 磁盘 LRU）
     pub async fn read(&self, ino: u64, offset: u64, size: u32) -> VfsResult<(Vec<u8>, bool)> {
         if ino == SPOTLIGHT_OPTOUT_INODE {
             return Ok((Vec::new(), true));
@@ -569,6 +672,17 @@ impl VfsEngine {
             return Ok((slice, end >= total));
         }
 
+        // 优先从 L3 本地暂存读取（保证 read-your-own-writes）
+        if let Some(spool) = &self.write_spool {
+            if let Some(res) = spool.read_local(&path, offset, size as usize) {
+                let (data, eof) = res?;
+                self.metrics
+                    .bytes_read
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                return Ok((data, eof));
+            }
+        }
+
         let attr = self.getattr_by_path(&path).await?;
         if attr.kind == VfsNodeKind::Directory {
             return Err(VfsError::IsDir);
@@ -577,27 +691,21 @@ impl VfsEngine {
             return Ok((Vec::new(), offset >= attr.size));
         }
 
-        let end = offset.saturating_add(size as u64).min(attr.size);
-        let key = to_opendal_key(&self.config.sub_prefix, &path, false);
-        let _permit = self
-            .read_sem
-            .acquire()
-            .await
-            .map_err(|_| VfsError::Io("read semaphore closed".into()))?;
-
-        let data = if self.config.profile.supports_range_read {
-            self.operator
-                .read_with(&key)
-                .range(offset..end)
-                .await
-                .map_err(map_opendal_err)?
-                .to_vec()
-        } else {
-            let full = self.operator.read(&key).await.map_err(map_opendal_err)?.to_vec();
-            let start_idx = (offset as usize).min(full.len());
-            let end_idx = (end as usize).min(full.len());
-            full[start_idx..end_idx].to_vec()
-        };
+        let remote_key = to_opendal_key(&self.config.sub_prefix, &path, false);
+        let version_tag = attr.version_tag();
+        let data = self
+            .read_cache
+            .read_range(
+                &self.operator,
+                &self.read_sem,
+                &path,
+                &remote_key,
+                &version_tag,
+                attr.size,
+                offset,
+                size as usize,
+            )
+            .await?;
 
         self.metrics
             .bytes_read
@@ -606,7 +714,6 @@ impl VfsEngine {
         Ok((data, eof))
     }
 
-    /// 写操作统一只读防线（默认只读，任何写操作在未开启写入时立刻返回 EROFS）
     fn ensure_writable(&self) -> VfsResult<()> {
         if self.config.read_only {
             Err(VfsError::ReadOnly)
@@ -615,7 +722,7 @@ impl VfsEngine {
         }
     }
 
-    /// 创建文件（若为 OS 垃圾文件仅写内存；只读模式下对真实文件拒绝并返回 EROFS）
+    /// 创建文件（优先在 L3 本地暂存创建，避免立即发空对象请求并完美配合编辑器原子保存）
     pub async fn create_file(&self, parent_ino: u64, name: &str) -> VfsResult<VfsAttr> {
         let parent_path = self.path_of_inode(parent_ino)?;
         let child_path = join_vfs_child(&parent_path, name)
@@ -629,6 +736,17 @@ impl VfsEngine {
         }
         self.ensure_writable()?;
 
+        self.read_cache.invalidate_path(&child_path);
+
+        if let Some(spool) = &self.write_spool {
+            let sm = spool.create_new(&child_path)?;
+            let ino = self.alloc_inode(&child_path);
+            let attr = VfsAttr::file(ino, sm.size, sm.mtime_secs, false, None);
+            self.put_attr_cache(&child_path, attr.clone());
+            self.invalidate_dir_cache(&parent_path);
+            return Ok(attr);
+        }
+
         let key = to_opendal_key(&self.config.sub_prefix, &child_path, false);
         let _permit = self
             .write_sem
@@ -641,12 +759,333 @@ impl VfsEngine {
             .map_err(map_opendal_err)?;
 
         let ino = self.alloc_inode(&child_path);
-        let now = now_unix_secs();
-        let attr = VfsAttr::file(ino, 0, now, false, None);
+        let attr = VfsAttr::file(ino, 0, now_unix_secs(), false, None);
         self.put_attr_cache(&child_path, attr.clone());
         self.invalidate_dir_cache(&parent_path);
         self.notify_shared_cache_dir(&parent_path);
         Ok(attr)
+    }
+
+    /// 随机偏移写入文件（进入 L3 WriteBackSpool，支持高速本地写入与后台异步回写）
+    pub async fn write(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<(usize, VfsAttr)> {
+        let path = self.path_of_inode(ino)?;
+        if self.config.ignore_os_junk && is_os_junk_path(&path) {
+            let mut junk = self.junk_store.lock().unwrap_or_else(|p| p.into_inner());
+            junk.upsert_file(path.clone(), offset, data);
+            drop(junk);
+            let attr = self.getattr_ephemeral_junk(&path)?;
+            return Ok((data.len(), attr));
+        }
+        self.ensure_writable()?;
+
+        let spool = self
+            .write_spool
+            .as_ref()
+            .ok_or_else(|| VfsError::Io("write spool unavailable".into()))?;
+
+        if spool.get_meta(&path).is_none() {
+            let existing = self.getattr_by_path(&path).await;
+            match existing {
+                Ok(attr) => {
+                    if attr.kind == VfsNodeKind::Directory {
+                        return Err(VfsError::IsDir);
+                    }
+                    spool
+                        .ensure_materialized(
+                            &self.operator,
+                            &self.read_sem,
+                            &path,
+                            true,
+                            attr.etag,
+                            false,
+                        )
+                        .await?;
+                }
+                Err(VfsError::NotFound) => {
+                    spool.create_new(&path)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let sm = spool.write_at(&path, offset, data)?;
+        self.read_cache.invalidate_path(&path);
+        self.metrics
+            .bytes_written
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        let attr = VfsAttr::file(ino, sm.size, sm.mtime_secs, false, None);
+        self.put_attr_cache(&path, attr.clone());
+        Ok((data.len(), attr))
+    }
+
+    /// 截断文件大小（`SETATTR size`）
+    pub async fn truncate(&self, ino: u64, new_size: u64) -> VfsResult<VfsAttr> {
+        let path = self.path_of_inode(ino)?;
+        if self.config.ignore_os_junk && is_os_junk_path(&path) {
+            let mut junk = self.junk_store.lock().unwrap_or_else(|p| p.into_inner());
+            junk.truncate(&path, new_size);
+            drop(junk);
+            return self.getattr_ephemeral_junk(&path);
+        }
+        self.ensure_writable()?;
+
+        let spool = self
+            .write_spool
+            .as_ref()
+            .ok_or_else(|| VfsError::Io("write spool unavailable".into()))?;
+
+        if spool.get_meta(&path).is_none() {
+            let existing = self.getattr_by_path(&path).await?;
+            if existing.kind == VfsNodeKind::Directory {
+                return Err(VfsError::IsDir);
+            }
+            spool
+                .ensure_materialized(
+                    &self.operator,
+                    &self.read_sem,
+                    &path,
+                    true,
+                    existing.etag,
+                    new_size == 0,
+                )
+                .await?;
+        }
+
+        let sm = spool.truncate(&path, new_size)?;
+        self.read_cache.invalidate_path(&path);
+        let attr = VfsAttr::file(ino, sm.size, sm.mtime_secs, false, None);
+        self.put_attr_cache(&path, attr.clone());
+        Ok(attr)
+    }
+
+    /// NFSv3 COMMIT / FUSE flush / release：将单个脏文件立即回写远端
+    pub async fn commit(&self, ino: u64) -> VfsResult<()> {
+        if self.config.read_only {
+            return Ok(());
+        }
+        let path = self.path_of_inode(ino)?;
+        if self.config.ignore_os_junk && is_os_junk_path(&path) {
+            return Ok(());
+        }
+        if let Some(spool) = &self.write_spool {
+            // 原子保存临时文件不因单次 COMMIT 立即上传，留给 debounce 窗口等待随后的 rename 合并
+            let (_, name) = split_vfs_parent(&path);
+            if noise_filter::is_atomic_save_temp_name(&name) {
+                return Ok(());
+            }
+            self.flush_single_path(spool, &path).await?;
+        }
+        Ok(())
+    }
+
+    /// 刷盘所有达到静默防抖窗口的脏文件（由后台定时器定期调用）
+    pub async fn flush_due(&self) {
+        let Some(spool) = &self.write_spool else {
+            return;
+        };
+        let due = spool.due_paths();
+        for path in due {
+            if let Err(err) = self.flush_single_path(spool, &path).await {
+                warn!("后台异步回写 {} 失败: {}", path, err);
+            }
+        }
+    }
+
+    /// 强制刷盘所有脏文件（用于卸载前安全排空队列或手动立即同步）
+    pub async fn flush_all(&self) -> VfsResult<()> {
+        let Some(spool) = &self.write_spool else {
+            return Ok(());
+        };
+        let all = spool.all_dirty_paths();
+        let mut first_err = None;
+        for path in all {
+            if let Err(err) = self.flush_single_path(spool, &path).await {
+                warn!("排空写回队列 {} 失败: {}", path, err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 重试所有上传失败的脏文件
+    pub async fn retry_failed_uploads(&self) -> VfsResult<()> {
+        let Some(spool) = &self.write_spool else {
+            return Ok(());
+        };
+        let paths = spool.retry_failed();
+        for path in paths {
+            self.flush_single_path(spool, &path).await?;
+        }
+        Ok(())
+    }
+
+    pub fn dismiss_conflict(&self, conflict_path: &str) {
+        if let Some(spool) = &self.write_spool {
+            spool.dismiss_conflict(conflict_path);
+        }
+    }
+
+    pub fn clear_read_cache(&self) {
+        self.read_cache.clear_all();
+    }
+
+    async fn flush_single_path(&self, spool: &WriteBackSpool, vfs_path: &str) -> VfsResult<()> {
+        let new_etag = spool
+            .flush_path(&self.operator, &self.write_sem, vfs_path)
+            .await?;
+        self.read_cache.invalidate_path(vfs_path);
+        let (parent, _) = split_vfs_parent(vfs_path);
+        self.invalidate_dir_cache(&parent);
+        {
+            let mut cache = self.meta_cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.negative.remove(vfs_path);
+            if let Some(etag) = new_etag {
+                if let Some(entry) = cache.attrs.get_mut(vfs_path) {
+                    entry.attr.etag = Some(etag);
+                }
+            }
+        }
+        self.notify_shared_cache_dir(&parent);
+        Ok(())
+    }
+
+    /// 重命名文件或目录（支持编辑器原子保存合并 + S3 Copy+Delete 适配 + Inode 子树原子更新）
+    pub async fn rename(
+        &self,
+        from_parent_ino: u64,
+        from_name: &str,
+        to_parent_ino: u64,
+        to_name: &str,
+    ) -> VfsResult<()> {
+        let from_parent = self.path_of_inode(from_parent_ino)?;
+        let to_parent = self.path_of_inode(to_parent_ino)?;
+        let old_path = join_vfs_child(&from_parent, from_name)
+            .ok_or_else(|| VfsError::InvalidInput(from_name.to_string()))?;
+        let new_path = join_vfs_child(&to_parent, to_name)
+            .ok_or_else(|| VfsError::InvalidInput(to_name.to_string()))?;
+
+        if old_path == new_path {
+            return Ok(());
+        }
+
+        if self.config.ignore_os_junk && is_os_junk_path(&old_path) && is_os_junk_path(&new_path) {
+            let mut junk = self.junk_store.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(old_entry) = junk.get(&old_path).cloned() {
+                junk.remove(&old_path);
+                if old_entry.is_dir {
+                    junk.create_empty(new_path, true);
+                } else {
+                    junk.upsert_file(new_path, 0, &old_entry.data);
+                }
+            }
+            return Ok(());
+        }
+        self.ensure_writable()?;
+
+        // 检查目标是否已有远端版本（保留其 ETag 用于冲突保护）
+        let target_remote = self.getattr_by_path(&new_path).await.ok();
+        let target_etag = target_remote.as_ref().and_then(|a| a.etag.clone());
+        let target_existed = target_remote.is_some();
+
+        // 1. 尝试编辑器原子保存本地合并：若源文件仅存在于本地 Spool，无需任何远端 copy/delete！
+        if let Some(spool) = &self.write_spool {
+            if spool.try_coalesce_rename(&old_path, &new_path, target_etag, target_existed) {
+                self.read_cache.invalidate_path(&old_path);
+                self.read_cache.invalidate_path(&new_path);
+                {
+                    let mut inodes = self.inodes.lock().unwrap_or_else(|p| p.into_inner());
+                    inodes.rename_subtree(&old_path, &new_path);
+                }
+                self.invalidate_meta_subtree(&old_path);
+                self.invalidate_meta_subtree(&new_path);
+                self.invalidate_dir_cache(&from_parent);
+                self.invalidate_dir_cache(&to_parent);
+                self.record_negative(&old_path);
+                return Ok(());
+            }
+        }
+
+        // 2. 先确保源路径在本地没有未刷盘修改
+        if let Some(spool) = &self.write_spool {
+            if spool.get_meta(&old_path).is_some() {
+                self.flush_single_path(spool, &old_path).await?;
+            }
+        }
+
+        let src_attr = self.getattr_by_path(&old_path).await?;
+        let is_dir = src_attr.kind == VfsNodeKind::Directory;
+        let old_key = to_opendal_key(&self.config.sub_prefix, &old_path, is_dir);
+        let new_key = to_opendal_key(&self.config.sub_prefix, &new_path, is_dir);
+
+        let _permit = self
+            .write_sem
+            .acquire()
+            .await
+            .map_err(|_| VfsError::Io("write semaphore closed".into()))?;
+
+        if self.config.profile.supports_atomic_rename {
+            self.operator
+                .rename(&old_key, &new_key)
+                .await
+                .map_err(map_opendal_err)?;
+        } else if !is_dir {
+            // S3 文件重命名：copy + delete
+            self.operator
+                .copy(&old_key, &new_key)
+                .await
+                .map_err(map_opendal_err)?;
+            self.operator
+                .delete(&old_key)
+                .await
+                .map_err(map_opendal_err)?;
+        } else {
+            // S3 目录重命名：递归列出前缀下所有对象逐一 copy + delete
+            let mut lister = self
+                .operator
+                .lister_with(&old_key)
+                .recursive(true)
+                .await
+                .map_err(map_opendal_err)?;
+            let mut keys = Vec::new();
+            while let Some(entry) = lister.try_next().await.map_err(map_opendal_err)? {
+                keys.push((entry.path().to_string(), entry.metadata().mode()));
+            }
+            for (k, mode) in &keys {
+                if let Some(suffix) = k.strip_prefix(&old_key) {
+                    let dst = format!("{}{}", new_key, suffix);
+                    if *mode == EntryMode::DIR {
+                        let _ = self.operator.create_dir(&dst).await;
+                    } else {
+                        self.operator.copy(k, &dst).await.map_err(map_opendal_err)?;
+                    }
+                }
+            }
+            for (k, _) in keys.into_iter().rev() {
+                let _ = self.operator.delete(&k).await;
+            }
+        }
+
+        self.read_cache.invalidate_path(&old_path);
+        self.read_cache.invalidate_path(&new_path);
+        {
+            let mut inodes = self.inodes.lock().unwrap_or_else(|p| p.into_inner());
+            inodes.rename_subtree(&old_path, &new_path);
+        }
+        self.invalidate_meta_subtree(&old_path);
+        self.invalidate_meta_subtree(&new_path);
+        self.invalidate_dir_cache(&from_parent);
+        self.invalidate_dir_cache(&to_parent);
+        self.record_negative(&old_path);
+        self.notify_shared_cache_subtree(&old_path);
+        self.notify_shared_cache_dir(&from_parent);
+        self.notify_shared_cache_dir(&to_parent);
+        Ok(())
     }
 
     /// 创建目录
@@ -696,6 +1135,18 @@ impl VfsEngine {
             return Err(VfsError::NotFound);
         }
         self.ensure_writable()?;
+
+        self.read_cache.invalidate_path(&child_path);
+        if let Some(spool) = &self.write_spool {
+            if let Some(local_only) = spool.remove_local(&child_path) {
+                if local_only {
+                    self.invalidate_subtree(&child_path);
+                    self.invalidate_dir_cache(&parent_path);
+                    self.record_negative(&child_path);
+                    return Ok(());
+                }
+            }
+        }
 
         let key = to_opendal_key(&self.config.sub_prefix, &child_path, false);
         let _permit = self
@@ -851,28 +1302,28 @@ impl VfsEngine {
         cache.dirs.remove(dir_path);
     }
 
-    fn invalidate_subtree(&self, path: &str) {
+    fn invalidate_meta_subtree(&self, path: &str) {
         let prefix = if path == "/" {
             "/".to_string()
         } else {
             format!("{}/", path)
         };
-        {
-            let mut cache = self.meta_cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache
-                .attrs
-                .retain(|k, _| k != path && !k.starts_with(&prefix));
-            cache
-                .dirs
-                .retain(|k, _| k != path && !k.starts_with(&prefix));
-            cache
-                .negative
-                .retain(|k, _| k != path && !k.starts_with(&prefix));
-        }
-        {
-            let mut inodes = self.inodes.lock().unwrap_or_else(|p| p.into_inner());
-            inodes.remove_subtree(path);
-        }
+        let mut cache = self.meta_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .attrs
+            .retain(|k, _| k != path && !k.starts_with(&prefix));
+        cache
+            .dirs
+            .retain(|k, _| k != path && !k.starts_with(&prefix));
+        cache
+            .negative
+            .retain(|k, _| k != path && !k.starts_with(&prefix));
+    }
+
+    fn invalidate_subtree(&self, path: &str) {
+        self.invalidate_meta_subtree(path);
+        let mut inodes = self.inodes.lock().unwrap_or_else(|p| p.into_inner());
+        inodes.remove_subtree(path);
     }
 
     fn notify_shared_cache_dir(&self, vfs_dir: &str) {
@@ -930,6 +1381,20 @@ mod tests {
         Operator::new(builder).unwrap().finish()
     }
 
+    fn make_vfs_config(read_only: bool, cache_dir: Option<PathBuf>, spool_dir: Option<PathBuf>) -> VfsConfig {
+        VfsConfig {
+            connection_id: "test-conn".to_string(),
+            sub_prefix: "/".to_string(),
+            read_only,
+            ignore_os_junk: true,
+            dir_cache_ttl: Duration::from_secs(60),
+            read_cache_max_bytes: 16 * 1024 * 1024,
+            read_cache_dir: cache_dir,
+            write_spool_dir: spool_dir,
+            profile: MountProtocolProfile::for_test_backend(),
+        }
+    }
+
     #[tokio::test]
     async fn read_only_vfs_lists_reads_and_blocks_writes() {
         let tmp = TempDir::new().unwrap();
@@ -937,26 +1402,14 @@ mod tests {
         std::fs::write(tmp.path().join("docs/résumé.txt"), b"hello mpfm vfs").unwrap();
 
         let op = make_fs_operator(tmp.path());
-        let vfs = VfsEngine::new(
-            op,
-            VfsConfig {
-                connection_id: "test-conn".to_string(),
-                sub_prefix: "/".to_string(),
-                read_only: true,
-                ignore_os_junk: true,
-                dir_cache_ttl: Duration::from_secs(60),
-                profile: MountProtocolProfile::for_test_backend(),
-            },
-        );
+        let vfs = VfsEngine::new(op, make_vfs_config(true, None, None));
 
-        // Root readdir exposes docs and virtual .metadata_never_index
         let root_entries = vfs.readdir(ROOT_INODE).await.unwrap();
         assert!(root_entries.iter().any(|e| e.name == "docs"));
         assert!(root_entries
             .iter()
             .any(|e| e.name == ".metadata_never_index"));
 
-        // Lookup with macOS NFD filename resolves to NFC file on storage!
         let docs = vfs.lookup(ROOT_INODE, "docs").await.unwrap();
         let nfd_name = "re\u{0301}sume\u{0301}.txt";
         let file = vfs.lookup(docs.ino, nfd_name).await.unwrap();
@@ -966,9 +1419,22 @@ mod tests {
         assert_eq!(chunk, b"mpfm");
         assert!(!eof);
 
-        // Default read-only mode strictly rejects real mutations with EROFS
         assert_eq!(
             vfs.create_file(docs.ino, "new.txt").await.unwrap_err(),
+            VfsError::ReadOnly
+        );
+        assert_eq!(
+            vfs.write(file.ino, 0, b"nope").await.unwrap_err(),
+            VfsError::ReadOnly
+        );
+        assert_eq!(
+            vfs.truncate(file.ino, 0).await.unwrap_err(),
+            VfsError::ReadOnly
+        );
+        assert_eq!(
+            vfs.rename(docs.ino, "résumé.txt", docs.ino, "renamed.txt")
+                .await
+                .unwrap_err(),
             VfsError::ReadOnly
         );
         assert_eq!(
@@ -980,14 +1446,14 @@ mod tests {
             VfsError::ReadOnly
         );
 
-        // Finder OS junk lookup returns NotFound without hitting remote, and creates stay ephemeral
+        // Finder OS junk stays ephemeral and never hits remote
         assert_eq!(
             vfs.lookup(docs.ino, ".DS_Store").await.unwrap_err(),
             VfsError::NotFound
         );
         let ds = vfs.create_file(docs.ino, ".DS_Store").await.unwrap();
-        assert_eq!(ds.size, 0);
-        // Confirm .DS_Store was NEVER created on the underlying remote storage!
+        let (written, _) = vfs.write(ds.ino, 0, b"Bud1").await.unwrap();
+        assert_eq!(written, 4);
         assert!(!tmp.path().join("docs/.DS_Store").exists());
     }
 
@@ -995,17 +1461,7 @@ mod tests {
     async fn negative_cache_absorbs_repeated_missing_lookups() {
         let tmp = TempDir::new().unwrap();
         let op = make_fs_operator(tmp.path());
-        let vfs = VfsEngine::new(
-            op,
-            VfsConfig {
-                connection_id: "test-neg".to_string(),
-                sub_prefix: "/".to_string(),
-                read_only: true,
-                ignore_os_junk: true,
-                dir_cache_ttl: Duration::from_secs(60),
-                profile: MountProtocolProfile::for_test_backend(),
-            },
-        );
+        let vfs = VfsEngine::new(op, make_vfs_config(true, None, None));
 
         assert_eq!(
             vfs.lookup(ROOT_INODE, "missing.bin").await.unwrap_err(),
@@ -1022,20 +1478,14 @@ mod tests {
     #[tokio::test]
     async fn rmdir_refuses_non_empty_directory_even_in_rw_mode() {
         let tmp = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join("keep_dir")).unwrap();
         std::fs::write(tmp.path().join("keep_dir/data.txt"), b"important").unwrap();
 
         let op = make_fs_operator(tmp.path());
         let vfs = VfsEngine::new(
             op,
-            VfsConfig {
-                connection_id: "test-rw".to_string(),
-                sub_prefix: "/".to_string(),
-                read_only: false,
-                ignore_os_junk: true,
-                dir_cache_ttl: Duration::from_secs(60),
-                profile: MountProtocolProfile::for_test_backend(),
-            },
+            make_vfs_config(false, None, Some(spool.path().to_path_buf())),
         );
 
         assert_eq!(
@@ -1043,5 +1493,53 @@ mod tests {
             VfsError::NotEmpty
         );
         assert!(tmp.path().join("keep_dir/data.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn rw_write_spool_supports_random_writes_atomic_save_and_flush() {
+        let remote = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
+        let op = make_fs_operator(remote.path());
+        let vfs = VfsEngine::new(
+            op,
+            make_vfs_config(
+                false,
+                Some(cache.path().to_path_buf()),
+                Some(spool.path().to_path_buf()),
+            ),
+        );
+
+        // 1. Atomic save flow: create .sb-temp -> write -> rename -> flush
+        let tmp_attr = vfs.create_file(ROOT_INODE, ".sb-9999").await.unwrap();
+        vfs.write(tmp_attr.ino, 0, b"hello world").await.unwrap();
+        vfs.write(tmp_attr.ino, 6, b"MPFM!").await.unwrap();
+
+        // Read-your-own-writes before upload
+        let (local_bytes, eof) = vfs.read(tmp_attr.ino, 0, 32).await.unwrap();
+        assert_eq!(local_bytes, b"hello MPFM!");
+        assert!(eof);
+
+        // Rename temp -> final coalesces without touching remote with .sb-9999
+        vfs.rename(ROOT_INODE, ".sb-9999", ROOT_INODE, "notes.txt")
+            .await
+            .unwrap();
+        assert!(!remote.path().join(".sb-9999").exists());
+
+        vfs.flush_all().await.unwrap();
+        assert!(!remote.path().join(".sb-9999").exists());
+        assert_eq!(
+            std::fs::read(remote.path().join("notes.txt")).unwrap(),
+            b"hello MPFM!"
+        );
+
+        // 2. Truncate & commit
+        let notes = vfs.lookup(ROOT_INODE, "notes.txt").await.unwrap();
+        vfs.truncate(notes.ino, 5).await.unwrap();
+        vfs.commit(notes.ino).await.unwrap();
+        assert_eq!(
+            std::fs::read(remote.path().join("notes.txt")).unwrap(),
+            b"hello"
+        );
     }
 }
