@@ -205,9 +205,9 @@ impl ChunkReadCache {
             }
         }
 
-        // 检测顺序读并异步预取后续块
+        // 检测顺序读并异步预取后续块（连续命中 >= 4 块时自适应扩大预读窗口至最多 8 块）
         if self.supports_range_read && self.read_ahead_chunks > 0 {
-            let should_prefetch = {
+            let adaptive_ahead: usize = {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let track = st.seq.entry(vfs_path.to_string()).or_default();
                 let sequential = last_chunk == track.last_chunk + 1
@@ -220,12 +220,18 @@ impl ChunkReadCache {
                     track.streak = 0;
                 }
                 track.last_chunk = last_chunk;
-                track.streak >= 1
+                if track.streak >= 4 {
+                    (self.read_ahead_chunks.saturating_mul(2)).min(8)
+                } else if track.streak >= 1 {
+                    self.read_ahead_chunks
+                } else {
+                    0
+                }
             };
 
-            if should_prefetch {
+            if adaptive_ahead > 0 {
                 let max_chunk = (file_size.saturating_sub(1)) / cs;
-                for ahead in 1..=(self.read_ahead_chunks as u64) {
+                for ahead in 1..=(adaptive_ahead as u64) {
                     let target = last_chunk + ahead;
                     if target > max_chunk {
                         break;

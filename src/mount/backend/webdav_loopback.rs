@@ -21,13 +21,23 @@ use crate::mount::backend::{spawn_background_flusher, RunningMount};
 use crate::mount::vfs::path_norm::{normalize_vfs_path, split_vfs_parent};
 use crate::mount::vfs::{VfsAttr, VfsEngine, VfsError, VfsNodeKind};
 
-const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// 流式 PUT 写入块大小（512 KiB），支持任意 GB 级文件零内存峰值上传
+const PUT_STREAM_BUF_BYTES: usize = 512 * 1024;
+/// 非 PUT 请求（如 PROPFIND/LOCK XML）最大可选请求体大小
+const MAX_CONTROL_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-struct HttpRequest {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyMode {
+    Empty,
+    Fixed(u64),
+    Chunked,
+}
+
+struct HttpHead {
     method: String,
     target: String,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
+    body_mode: BodyMode,
 }
 
 enum HttpReadError {
@@ -35,60 +45,9 @@ enum HttpReadError {
     Status(u16, &'static str),
 }
 
-async fn read_chunked_body<R: AsyncRead + Unpin>(
+async fn read_http_head<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
-) -> std::result::Result<Vec<u8>, HttpReadError> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .await
-            .map_err(HttpReadError::Io)?;
-        if n == 0 {
-            return Err(HttpReadError::Status(400, "Bad Request"));
-        }
-        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| HttpReadError::Status(400, "Bad Request"))?;
-        if chunk_len == 0 {
-            // 读取可选 trailer 行直到空行
-            loop {
-                let mut trailer = String::new();
-                let r = reader
-                    .read_line(&mut trailer)
-                    .await
-                    .map_err(HttpReadError::Io)?;
-                if r == 0 || trailer == "\r\n" || trailer == "\n" {
-                    break;
-                }
-            }
-            return Ok(out);
-        }
-        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
-            return Err(HttpReadError::Status(413, "Payload Too Large"));
-        }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .await
-            .map_err(HttpReadError::Io)?;
-        // 消耗每个 chunk 后的 CRLF
-        let mut crlf = String::new();
-        let r = reader
-            .read_line(&mut crlf)
-            .await
-            .map_err(HttpReadError::Io)?;
-        if r == 0 || (crlf != "\r\n" && crlf != "\n") {
-            return Err(HttpReadError::Status(400, "Bad Request"));
-        }
-    }
-}
-
-async fn read_http_request<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-) -> std::result::Result<Option<HttpRequest>, HttpReadError> {
+) -> std::result::Result<Option<HttpHead>, HttpReadError> {
     let mut request_line = String::new();
     let n = reader
         .read_line(&mut request_line)
@@ -120,43 +79,204 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         }
     }
 
-    let body = if let Some(te_raw) = headers.get("transfer-encoding") {
+    let body_mode = if let Some(te_raw) = headers.get("transfer-encoding") {
         let codings: Vec<String> = te_raw
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
         if codings.len() == 1 && codings[0] == "chunked" {
-            read_chunked_body(reader).await?
+            BodyMode::Chunked
         } else {
             return Err(HttpReadError::Status(501, "Not Implemented"));
         }
     } else if let Some(cl_raw) = headers.get("content-length") {
-        let content_len: usize = cl_raw
+        let content_len: u64 = cl_raw
             .trim()
             .parse()
             .map_err(|_| HttpReadError::Status(400, "Bad Request"))?;
-        if content_len > MAX_HTTP_BODY_BYTES {
-            return Err(HttpReadError::Status(413, "Payload Too Large"));
+        if content_len == 0 {
+            BodyMode::Empty
+        } else {
+            BodyMode::Fixed(content_len)
         }
-        let mut buf = vec![0u8; content_len];
-        if content_len > 0 {
-            reader
-                .read_exact(&mut buf)
-                .await
-                .map_err(HttpReadError::Io)?;
-        }
-        buf
     } else {
-        Vec::new()
+        BodyMode::Empty
     };
 
-    Ok(Some(HttpRequest {
+    Ok(Some(HttpHead {
         method,
         target,
         headers,
-        body,
+        body_mode,
     }))
+}
+
+async fn stream_put_body_to_vfs<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    body_mode: BodyMode,
+    vfs: &VfsEngine,
+    ino: u64,
+) -> std::result::Result<(), HttpReadError> {
+    let mut offset: u64 = 0;
+    let mut buf = vec![0u8; PUT_STREAM_BUF_BYTES];
+
+    match body_mode {
+        BodyMode::Empty => Ok(()),
+        BodyMode::Fixed(mut remaining) => {
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len() as u64) as usize;
+                let n = reader
+                    .read(&mut buf[..to_read])
+                    .await
+                    .map_err(HttpReadError::Io)?;
+                if n == 0 {
+                    // 客户端未发完 Content-Length 即断连：绝不提交残缺文件
+                    return Err(HttpReadError::Status(400, "Bad Request"));
+                }
+                vfs.write(ino, offset, &buf[..n]).await.map_err(|e| {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    HttpReadError::Status(code, reason)
+                })?;
+                offset = offset.saturating_add(n as u64);
+                remaining -= n as u64;
+            }
+            Ok(())
+        }
+        BodyMode::Chunked => loop {
+            let mut size_line = String::new();
+            let n = reader
+                .read_line(&mut size_line)
+                .await
+                .map_err(HttpReadError::Io)?;
+            if n == 0 {
+                return Err(HttpReadError::Status(400, "Bad Request"));
+            }
+            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let mut chunk_remaining = u64::from_str_radix(size_hex, 16)
+                .map_err(|_| HttpReadError::Status(400, "Bad Request"))?;
+            if chunk_remaining == 0 {
+                // 读取可选 trailer 行直到空行
+                loop {
+                    let mut trailer = String::new();
+                    let r = reader
+                        .read_line(&mut trailer)
+                        .await
+                        .map_err(HttpReadError::Io)?;
+                    if r == 0 || trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            while chunk_remaining > 0 {
+                let to_read = chunk_remaining.min(buf.len() as u64) as usize;
+                let r = reader
+                    .read(&mut buf[..to_read])
+                    .await
+                    .map_err(HttpReadError::Io)?;
+                if r == 0 {
+                    return Err(HttpReadError::Status(400, "Bad Request"));
+                }
+                vfs.write(ino, offset, &buf[..r]).await.map_err(|e| {
+                    let (code, reason) = vfs_err_to_http(&e);
+                    HttpReadError::Status(code, reason)
+                })?;
+                offset = offset.saturating_add(r as u64);
+                chunk_remaining -= r as u64;
+            }
+            // 消耗每个 chunk 后的 CRLF
+            let mut crlf = String::new();
+            let r = reader
+                .read_line(&mut crlf)
+                .await
+                .map_err(HttpReadError::Io)?;
+            if r == 0 || (crlf != "\r\n" && crlf != "\n") {
+                return Err(HttpReadError::Status(400, "Bad Request"));
+            }
+        },
+    }
+}
+
+async fn drain_control_body<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    body_mode: BodyMode,
+) -> std::result::Result<(), HttpReadError> {
+    match body_mode {
+        BodyMode::Empty => Ok(()),
+        BodyMode::Fixed(len) => {
+            if len > MAX_CONTROL_BODY_BYTES as u64 {
+                return Err(HttpReadError::Status(413, "Payload Too Large"));
+            }
+            let mut remaining = len as usize;
+            let mut sink = [0u8; 8192];
+            while remaining > 0 {
+                let to_read = remaining.min(sink.len());
+                let n = reader
+                    .read(&mut sink[..to_read])
+                    .await
+                    .map_err(HttpReadError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                remaining -= n;
+            }
+            Ok(())
+        }
+        BodyMode::Chunked => {
+            let mut total = 0usize;
+            let mut sink = [0u8; 8192];
+            loop {
+                let mut size_line = String::new();
+                let n = reader
+                    .read_line(&mut size_line)
+                    .await
+                    .map_err(HttpReadError::Io)?;
+                if n == 0 {
+                    return Err(HttpReadError::Status(400, "Bad Request"));
+                }
+                let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+                let mut chunk_len = usize::from_str_radix(size_hex, 16)
+                    .map_err(|_| HttpReadError::Status(400, "Bad Request"))?;
+                if chunk_len == 0 {
+                    loop {
+                        let mut trailer = String::new();
+                        let r = reader
+                            .read_line(&mut trailer)
+                            .await
+                            .map_err(HttpReadError::Io)?;
+                        if r == 0 || trailer == "\r\n" || trailer == "\n" {
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+                total = total.saturating_add(chunk_len);
+                if total > MAX_CONTROL_BODY_BYTES {
+                    return Err(HttpReadError::Status(413, "Payload Too Large"));
+                }
+                while chunk_len > 0 {
+                    let to_read = chunk_len.min(sink.len());
+                    let r = reader
+                        .read(&mut sink[..to_read])
+                        .await
+                        .map_err(HttpReadError::Io)?;
+                    if r == 0 {
+                        return Err(HttpReadError::Status(400, "Bad Request"));
+                    }
+                    chunk_len -= r;
+                }
+                let mut crlf = String::new();
+                let r = reader
+                    .read_line(&mut crlf)
+                    .await
+                    .map_err(HttpReadError::Io)?;
+                if r == 0 || (crlf != "\r\n" && crlf != "\n") {
+                    return Err(HttpReadError::Status(400, "Bad Request"));
+                }
+            }
+        }
+    }
 }
 
 async fn write_http_response<W: AsyncWrite + Unpin>(
@@ -211,7 +331,7 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    let req = match read_http_request(&mut reader).await {
+    let req = match read_http_head(&mut reader).await {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err(HttpReadError::Status(code, reason)) => {
@@ -219,7 +339,7 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
         Err(HttpReadError::Io(err)) => {
-            debug!("WebDAV 读取请求失败: {}", err);
+            debug!("WebDAV 读取请求头失败: {}", err);
             return;
         }
     };
@@ -237,6 +357,20 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
     };
+
+    if req.method != "PUT" {
+        if let Err(err) = drain_control_body(&mut reader, req.body_mode).await {
+            match err {
+                HttpReadError::Status(code, reason) => {
+                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                }
+                HttpReadError::Io(e) => {
+                    debug!("WebDAV 读取控制请求体失败: {}", e);
+                }
+            }
+            return;
+        }
+    }
 
     match req.method.as_str() {
         "OPTIONS" => {
@@ -411,12 +545,33 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     return;
                 }
             };
-            if !req.body.is_empty() {
-                if let Err(e) = vfs.write(created.ino, 0, &req.body).await {
-                    let (code, reason) = vfs_err_to_http(&e);
-                    let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
-                    return;
+            if req
+                .headers
+                .get("expect")
+                .map(|v| v.to_ascii_lowercase().contains("100-continue"))
+                .unwrap_or(false)
+                && write_half
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await
+                    .is_err()
+            {
+                vfs.discard_uncommitted(created.ino);
+                return;
+            }
+            if let Err(err) =
+                stream_put_body_to_vfs(&mut reader, req.body_mode, &vfs, created.ino).await
+            {
+                // 中途断连或帧解析错误：丢弃残缺暂存，保护远端原文件不被后续后台刷盘覆盖
+                vfs.discard_uncommitted(created.ino);
+                match err {
+                    HttpReadError::Status(code, reason) => {
+                        let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+                    }
+                    HttpReadError::Io(e) => {
+                        debug!("WebDAV 流式 PUT 写入中断: {}", e);
+                    }
                 }
+                return;
             }
             if let Err(e) = vfs.commit(created.ino).await {
                 let (code, reason) = vfs_err_to_http(&e);
@@ -1041,6 +1196,71 @@ mod tests {
         assert_eq!(
             std::fs::read(remote.path().join("important.txt")).unwrap(),
             b"hello world"
+        );
+
+        // 3. Truncated mid-stream PUT discards uncommitted spool and keeps remote file intact
+        let broken_req = b"PUT /tok99/important.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\npartial";
+        let broken_resp = http_call(vfs.clone(), tok, broken_req).await;
+        assert!(broken_resp.contains("400 Bad Request"));
+        vfs.flush_all().await.unwrap();
+        assert_eq!(
+            std::fs::read(remote.path().join("important.txt")).unwrap(),
+            b"hello world"
+        );
+    }
+
+    #[tokio::test]
+    async fn webdav_streaming_put_handles_multi_megabyte_fixed_and_chunked_bodies() {
+        let remote = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let vfs = Arc::new(VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "dav-stream".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: false,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 4 * 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: Some(spool.path().to_path_buf()),
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        ));
+        let tok = "streamtok";
+
+        // Fixed-length 1.5 MiB payload (> PUT_STREAM_BUF_BYTES = 512 KiB)
+        let payload: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 239) as u8).collect();
+        let mut raw = format!(
+            "PUT /{}/large.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            tok,
+            payload.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&payload);
+
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let srv = tokio::spawn(handle_webdav_stream(
+            server,
+            vfs.clone(),
+            Arc::new(tok.to_string()),
+        ));
+        let writer = tokio::spawn(async move {
+            client.write_all(&raw).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        });
+        let resp = writer.await.unwrap();
+        let _ = srv.await;
+        assert!(resp.contains("201 Created"), "resp was: {}", resp);
+        assert_eq!(
+            std::fs::read(remote.path().join("large.bin")).unwrap(),
+            payload
         );
     }
 }

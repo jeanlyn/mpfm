@@ -2,24 +2,31 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::BytesMut;
 use chrono::Utc;
+use futures_util::TryStreamExt;
 use log::{debug, info, warn};
 use opendal::{ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 use crate::core::paths::ensure_private_dir;
-use crate::mount::types::MountConflict;
+use crate::mount::types::{ActiveMountUpload, MountConflict};
 use crate::mount::vfs::noise_filter::is_atomic_save_temp_name;
 use crate::mount::vfs::path_norm::{split_vfs_parent, to_opendal_key};
 use crate::mount::vfs::{map_opendal_err, VfsError, VfsResult};
 
 const SPOOL_MANIFEST_FILE: &str = "spool-manifest.json";
 const UPLOAD_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+const MULTIPART_SPOOL_THRESHOLD: u64 = 8 * 1024 * 1024;
+const MULTIPART_SPOOL_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MULTIPART_SPOOL_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct SpoolMetadata {
@@ -49,6 +56,8 @@ struct SpoolEntry {
     existed_remotely: bool,
     dirty: bool,
     uploading: bool,
+    uploaded_bytes: Arc<AtomicU64>,
+    upload_started_at: Option<Instant>,
     generation: u64,
     last_write_at: Instant,
     debounce: Duration,
@@ -144,6 +153,8 @@ impl WriteBackSpool {
                     existed_remotely: rec.existed_remotely,
                     dirty: true,
                     uploading: false,
+                    uploaded_bytes: Arc::new(AtomicU64::new(0)),
+                    upload_started_at: None,
                     generation: 1,
                     // 立即到期，重挂后尽快回写恢复
                     last_write_at: Instant::now()
@@ -317,6 +328,8 @@ impl WriteBackSpool {
                 existed_remotely: false,
                 dirty: true,
                 uploading: false,
+                uploaded_bytes: Arc::new(AtomicU64::new(0)),
+                upload_started_at: None,
                 generation: 1,
                 last_write_at: Instant::now(),
                 debounce,
@@ -355,12 +368,40 @@ impl WriteBackSpool {
                 .acquire()
                 .await
                 .map_err(|_| VfsError::Io("read semaphore closed".into()))?;
-            let bytes = operator.read(&key).await.map_err(map_opendal_err)?.to_vec();
-            let mut f =
+            let meta = operator.stat(&key).await.map_err(map_opendal_err)?;
+            let remote_len = meta.content_length();
+            let std_file =
                 Self::create_private_file(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
-            f.write_all(&bytes)
-                .map_err(|e| VfsError::Io(e.to_string()))?;
-            bytes.len() as u64
+            if remote_len > 0 {
+                let mut async_file = tokio::fs::File::from_std(std_file);
+                let stream_res: VfsResult<()> = async {
+                    let reader = operator.reader(&key).await.map_err(map_opendal_err)?;
+                    let mut stream = reader
+                        .into_stream(0..remote_len)
+                        .await
+                        .map_err(map_opendal_err)?;
+                    while let Some(chunk) = stream.try_next().await.map_err(map_opendal_err)? {
+                        let bytes = chunk.to_bytes();
+                        if !bytes.is_empty() {
+                            async_file
+                                .write_all(&bytes)
+                                .await
+                                .map_err(|e| VfsError::Io(e.to_string()))?;
+                        }
+                    }
+                    async_file
+                        .flush()
+                        .await
+                        .map_err(|e| VfsError::Io(e.to_string()))?;
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = stream_res {
+                    let _ = fs::remove_file(&local_file);
+                    return Err(err);
+                }
+            }
+            remote_len
         } else {
             Self::create_private_file(&local_file).map_err(|e| VfsError::Io(e.to_string()))?;
             0
@@ -386,6 +427,8 @@ impl WriteBackSpool {
                 last_write_at: Instant::now(),
                 debounce,
                 last_error: None,
+                uploaded_bytes: Arc::new(AtomicU64::new(0)),
+                upload_started_at: None,
             },
         );
         if truncate_zero {
@@ -623,21 +666,51 @@ impl WriteBackSpool {
         st.conflicts.retain(|c| c.conflict_path != conflict_path);
     }
 
-    /// 返回 `(pending_uploads, active_uploads, failed_uploads, conflicts)`
-    pub fn status_counts(&self) -> (usize, usize, usize, Vec<MountConflict>) {
+    /// 返回 `(pending_uploads, active_uploads, failed_uploads, active_upload_items, conflicts)`
+    pub fn status_counts(
+        &self,
+    ) -> (
+        usize,
+        usize,
+        usize,
+        Vec<ActiveMountUpload>,
+        Vec<MountConflict>,
+    ) {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let pending = st
             .entries
             .values()
             .filter(|e| e.dirty && !e.uploading)
             .count();
-        let active = st.entries.values().filter(|e| e.uploading).count();
+        let mut active_items = Vec::new();
+        for (vfs_path, entry) in &st.entries {
+            if entry.uploading {
+                let uploaded = entry.uploaded_bytes.load(Ordering::Relaxed).min(entry.size);
+                let elapsed = entry
+                    .upload_started_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                let bytes_per_sec = if elapsed > 0.05 {
+                    (uploaded as f64 / elapsed) as u64
+                } else {
+                    0
+                };
+                active_items.push(ActiveMountUpload {
+                    vfs_path: vfs_path.clone(),
+                    uploaded_bytes: uploaded,
+                    total_bytes: entry.size,
+                    bytes_per_sec,
+                });
+            }
+        }
+        active_items.sort_by(|a, b| a.vfs_path.cmp(&b.vfs_path));
+        let active = active_items.len();
         let failed = st
             .entries
             .values()
             .filter(|e| e.last_error.is_some())
             .count();
-        (pending, active, failed, st.conflicts.clone())
+        (pending, active, failed, active_items, st.conflicts.clone())
     }
 
     /// 将单个路径上传回写远端：
@@ -651,7 +724,14 @@ impl WriteBackSpool {
         let mut last_etag: Option<String> = None;
 
         loop {
-            let (local_file, generation, baseline_etag, existed_remotely, wait_notify) = {
+            let (
+                local_file,
+                generation,
+                baseline_etag,
+                existed_remotely,
+                progress_counter,
+                wait_notify,
+            ) = {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(entry) = st.entries.get_mut(vfs_path) else {
                     return Ok(last_etag);
@@ -663,6 +743,7 @@ impl WriteBackSpool {
                         0,
                         None,
                         false,
+                        entry.uploaded_bytes.clone(),
                         Some(st.upload_notify.clone()),
                     )
                 } else if !entry.dirty {
@@ -673,11 +754,14 @@ impl WriteBackSpool {
                 } else {
                     entry.uploading = true;
                     entry.last_error = None;
+                    entry.uploaded_bytes.store(0, Ordering::Relaxed);
+                    entry.upload_started_at = Some(Instant::now());
                     (
                         entry.local_file.clone(),
                         entry.generation,
                         entry.baseline_etag.clone(),
                         entry.existed_remotely,
+                        entry.uploaded_bytes.clone(),
                         None,
                     )
                 }
@@ -705,6 +789,7 @@ impl WriteBackSpool {
                     &local_file,
                     baseline_etag.as_deref(),
                     existed_remotely,
+                    &progress_counter,
                 )
                 .await;
 
@@ -720,6 +805,7 @@ impl WriteBackSpool {
                         let mut need_more = false;
                         if let Some(entry) = st.entries.get_mut(vfs_path) {
                             entry.uploading = false;
+                            entry.upload_started_at = None;
                             entry.existed_remotely = true;
                             entry.baseline_etag = new_etag;
                             if entry.generation == generation {
@@ -738,6 +824,7 @@ impl WriteBackSpool {
                     Err(err) => {
                         if let Some(entry) = st.entries.get_mut(vfs_path) {
                             entry.uploading = false;
+                            entry.upload_started_at = None;
                             entry.last_error = Some(err.to_string());
                         }
                         self.persist_manifest_locked(&st);
@@ -755,6 +842,7 @@ impl WriteBackSpool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_spool_file(
         &self,
         operator: &Operator,
@@ -763,6 +851,7 @@ impl WriteBackSpool {
         local_file: &Path,
         baseline_etag: Option<&str>,
         existed_remotely: bool,
+        progress_counter: &Arc<AtomicU64>,
     ) -> VfsResult<(Option<String>, Option<MountConflict>)> {
         let _permit = write_sem
             .acquire()
@@ -782,7 +871,9 @@ impl WriteBackSpool {
                         operator,
                         &remote_key,
                         local_file,
+                        file_len,
                         Some(expected_etag),
+                        progress_counter,
                     )
                     .await?
                     {
@@ -805,8 +896,15 @@ impl WriteBackSpool {
                                 "原子条件写回检测到远端冲突 {} (if_match={})，已另存为 {}",
                                 vfs_path, expected_etag, conflict_vfs
                             );
-                            write_local_file_unconditional(operator, &conflict_key, local_file)
-                                .await?;
+                            progress_counter.store(0, Ordering::Relaxed);
+                            write_local_file_unconditional(
+                                operator,
+                                &conflict_key,
+                                local_file,
+                                file_len,
+                                progress_counter,
+                            )
+                            .await?;
                             let conflict = MountConflict {
                                 remote_path: vfs_path.to_string(),
                                 conflict_path: conflict_vfs,
@@ -835,10 +933,13 @@ impl WriteBackSpool {
                                         "检测到远端版本冲突 {} (期望 ETag={}, 当前={})，已另存为 {}",
                                         vfs_path, expected_etag, current_etag, conflict_vfs
                                     );
+                                    progress_counter.store(0, Ordering::Relaxed);
                                     write_local_file_unconditional(
                                         operator,
                                         &conflict_key,
                                         local_file,
+                                        file_len,
+                                        progress_counter,
                                     )
                                     .await?;
                                     let conflict = MountConflict {
@@ -867,8 +968,15 @@ impl WriteBackSpool {
             }
         }
 
-        // 2. 常规流式上传
-        write_local_file_unconditional(operator, &remote_key, local_file).await?;
+        // 2. 常规流式/并发分片上传
+        write_local_file_unconditional(
+            operator,
+            &remote_key,
+            local_file,
+            file_len,
+            progress_counter,
+        )
+        .await?;
         let new_etag = operator
             .stat(&remote_key)
             .await
@@ -890,11 +998,20 @@ async fn write_local_file_conditional(
     operator: &Operator,
     remote_key: &str,
     local_file: &Path,
+    file_len: u64,
     if_match_etag: Option<&str>,
+    progress_counter: &Arc<AtomicU64>,
 ) -> VfsResult<bool> {
+    let use_multipart =
+        operator.info().full_capability().write_can_multi && file_len >= MULTIPART_SPOOL_THRESHOLD;
     let mut builder = operator.writer_with(remote_key);
     if let Some(etag) = if_match_etag {
         builder = builder.if_match(etag);
+    }
+    if use_multipart {
+        builder = builder
+            .chunk(MULTIPART_SPOOL_CHUNK_BYTES)
+            .concurrent(MULTIPART_SPOOL_CONCURRENCY);
     }
     let mut writer = match builder.await {
         Ok(w) => w,
@@ -909,19 +1026,33 @@ async fn write_local_file_conditional(
         Err(err) => return Err(map_opendal_err(err)),
     };
 
+    let chunk_size = if use_multipart {
+        MULTIPART_SPOOL_CHUNK_BYTES
+    } else {
+        UPLOAD_STREAM_CHUNK_BYTES
+    };
     let write_res: std::result::Result<(), opendal::Error> = async {
-        let mut f = fs::File::open(local_file).map_err(|e| {
+        let mut f = tokio::fs::File::open(local_file).await.map_err(|e| {
             opendal::Error::new(ErrorKind::Unexpected, "open spool file").set_source(e)
         })?;
-        let mut buf = vec![0u8; UPLOAD_STREAM_CHUNK_BYTES];
+        let mut buf = BytesMut::with_capacity(chunk_size);
         loop {
-            let n = f.read(&mut buf).map_err(|e| {
-                opendal::Error::new(ErrorKind::Unexpected, "read spool file").set_source(e)
-            })?;
-            if n == 0 {
+            buf.clear();
+            while buf.len() < chunk_size {
+                let n = f.read_buf(&mut buf).await.map_err(|e| {
+                    opendal::Error::new(ErrorKind::Unexpected, "read spool file").set_source(e)
+                })?;
+                if n == 0 {
+                    break;
+                }
+            }
+            if buf.is_empty() {
                 break;
             }
-            writer.write(buf[..n].to_vec()).await?;
+            let chunk_bytes = buf.split().freeze();
+            let written = chunk_bytes.len() as u64;
+            writer.write(chunk_bytes).await?;
+            progress_counter.fetch_add(written, Ordering::Relaxed);
         }
         writer.close().await?;
         Ok(())
@@ -950,29 +1081,56 @@ async fn write_local_file_unconditional(
     operator: &Operator,
     remote_key: &str,
     local_file: &Path,
+    file_len: u64,
+    progress_counter: &Arc<AtomicU64>,
 ) -> VfsResult<()> {
-    let file_len = fs::metadata(local_file)
-        .map_err(|e| VfsError::Io(e.to_string()))?
-        .len();
     if file_len <= 4 * 1024 * 1024 {
-        let bytes = fs::read(local_file).map_err(|e| VfsError::Io(e.to_string()))?;
+        let bytes = tokio::fs::read(local_file)
+            .await
+            .map_err(|e| VfsError::Io(e.to_string()))?;
         operator
             .write(remote_key, bytes)
             .await
             .map_err(map_opendal_err)?;
+        progress_counter.store(file_len, Ordering::Relaxed);
     } else {
-        let mut writer = operator.writer(remote_key).await.map_err(map_opendal_err)?;
-        let mut f = fs::File::open(local_file).map_err(|e| VfsError::Io(e.to_string()))?;
-        let mut buf = vec![0u8; UPLOAD_STREAM_CHUNK_BYTES];
+        let use_multipart = operator.info().full_capability().write_can_multi
+            && file_len >= MULTIPART_SPOOL_THRESHOLD;
+        let mut builder = operator.writer_with(remote_key);
+        let chunk_size = if use_multipart {
+            builder = builder
+                .chunk(MULTIPART_SPOOL_CHUNK_BYTES)
+                .concurrent(MULTIPART_SPOOL_CONCURRENCY);
+            MULTIPART_SPOOL_CHUNK_BYTES
+        } else {
+            UPLOAD_STREAM_CHUNK_BYTES
+        };
+        let mut writer = builder.await.map_err(map_opendal_err)?;
+        let mut f = tokio::fs::File::open(local_file)
+            .await
+            .map_err(|e| VfsError::Io(e.to_string()))?;
+        let mut buf = BytesMut::with_capacity(chunk_size);
         loop {
-            let n = f.read(&mut buf).map_err(|e| VfsError::Io(e.to_string()))?;
-            if n == 0 {
+            buf.clear();
+            while buf.len() < chunk_size {
+                let n = f
+                    .read_buf(&mut buf)
+                    .await
+                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+            }
+            if buf.is_empty() {
                 break;
             }
-            if let Err(err) = writer.write(buf[..n].to_vec()).await {
+            let chunk_bytes = buf.split().freeze();
+            let written = chunk_bytes.len() as u64;
+            if let Err(err) = writer.write(chunk_bytes).await {
                 let _ = writer.abort().await;
                 return Err(map_opendal_err(err));
             }
+            progress_counter.fetch_add(written, Ordering::Relaxed);
         }
         if let Err(err) = writer.close().await {
             let _ = writer.abort().await;
@@ -1073,7 +1231,7 @@ mod tests {
             Duration::from_secs(60),
         )
         .unwrap();
-        let (pending, _, _, _) = recovered.status_counts();
+        let (pending, _, _, _, _) = recovered.status_counts();
         assert_eq!(pending, 1, "reopened spool must recover pending write");
         assert_eq!(recovered.get_meta("/draft.md").unwrap().size, 14);
 
@@ -1117,7 +1275,11 @@ mod tests {
 
         // Wait until t1 marks entry as uploading
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(spool.status_counts().1, 1);
+        let (_, active, _, active_items, _) = spool.status_counts();
+        assert_eq!(active, 1);
+        assert_eq!(active_items.len(), 1);
+        assert_eq!(active_items[0].vfs_path, "/big.bin");
+        assert_eq!(active_items[0].total_bytes, 17);
 
         let s2 = spool.clone();
         let op2 = op.clone();
@@ -1139,6 +1301,47 @@ mod tests {
             fs::read(remote.path().join("big.bin")).unwrap(),
             b"important payload"
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_cow_materialize_handles_large_remote_file_and_writes_back() {
+        let remote = TempDir::new().unwrap();
+        let spool_dir = TempDir::new().unwrap();
+        // 1.5 MiB remote file
+        let initial: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(remote.path().join("cow.bin"), &initial).unwrap();
+
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let read_sem = Arc::new(Semaphore::new(2));
+        let write_sem = Arc::new(Semaphore::new(2));
+        let spool = WriteBackSpool::new(
+            spool_dir.path().to_path_buf(),
+            "/".to_string(),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        spool
+            .ensure_materialized(&op, &read_sem, "/cow.bin", true, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            spool.get_meta("/cow.bin").unwrap().size,
+            initial.len() as u64
+        );
+
+        // Overwrite a small slice in the middle and flush back
+        spool.write_at("/cow.bin", 1024, b"PATCHED!").unwrap();
+        spool.flush_path(&op, &write_sem, "/cow.bin").await.unwrap();
+
+        let after = fs::read(remote.path().join("cow.bin")).unwrap();
+        assert_eq!(after.len(), initial.len());
+        assert_eq!(&after[1024..1032], b"PATCHED!");
+        assert_eq!(&after[..1024], &initial[..1024]);
+        assert_eq!(&after[1032..], &initial[1032..]);
     }
 
     #[test]

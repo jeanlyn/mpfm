@@ -284,7 +284,7 @@ impl VfsEngine {
 
     pub fn metrics_snapshot(&self) -> MountMetricsSnapshot {
         let (rc_hits, rc_misses, disk_bytes) = self.read_cache.stats();
-        let (pending, active, failed, conflicts) = self
+        let (pending, active, failed, active_upload_items, conflicts) = self
             .write_spool
             .as_ref()
             .map(|s| s.status_counts())
@@ -298,6 +298,7 @@ impl VfsEngine {
             pending_uploads: pending,
             active_uploads: active,
             failed_uploads: failed,
+            active_upload_items,
             conflicts,
         }
     }
@@ -938,6 +939,19 @@ impl VfsEngine {
             self.flush_single_path(spool, &path).await?;
         }
         Ok(())
+    }
+
+    /// 丢弃尚未提交的本地写暂存（如流式 WebDAV PUT 中途断连或帧解析失败时，避免后续后台刷盘把残缺内容覆盖到远端）
+    pub fn discard_uncommitted(&self, ino: u64) {
+        if let Ok(path) = self.path_of_inode(ino) {
+            if let Some(spool) = &self.write_spool {
+                spool.remove_local(&path);
+            }
+            let (parent, _) = split_vfs_parent(&path);
+            self.invalidate_subtree(&path);
+            self.invalidate_dir_cache(&parent);
+            self.read_cache.invalidate_path(&path);
+        }
     }
 
     /// 刷盘所有达到静默防抖窗口的脏文件（由后台定时器定期调用）

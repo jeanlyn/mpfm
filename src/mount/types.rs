@@ -36,6 +36,16 @@ pub struct MountConflict {
     pub message: String,
 }
 
+/// 正在后台回写远端的单个大文件实时进度
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveMountUpload {
+    pub vfs_path: String,
+    pub uploaded_bytes: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: u64,
+}
+
 /// 单个挂载卷的实时性能与同步指标快照
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +58,7 @@ pub struct MountMetricsSnapshot {
     pub pending_uploads: usize,
     pub active_uploads: usize,
     pub failed_uploads: usize,
+    pub active_upload_items: Vec<ActiveMountUpload>,
     pub conflicts: Vec<MountConflict>,
 }
 
