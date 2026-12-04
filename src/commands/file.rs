@@ -1092,24 +1092,126 @@ pub async fn download_file(
     remote_path: String,
     local_path: String,
 ) -> ApiResponse<bool> {
-    match get_connection_config(&connection_id) {
-        Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {
-            Ok(protocol) => match protocol.create_operator() {
+    download_file_with_progress(connection_id, remote_path, local_path, None).await
+}
+
+/// 流式/并发 Range 下载文件并向 UI 推送实时字节进度，支持取消与大文件断点续传
+pub async fn download_file_with_progress(
+    connection_id: String,
+    remote_path: String,
+    local_path: String,
+    progress_tx: Option<Sender<UploadProgressPayload>>,
+) -> ApiResponse<bool> {
+    let transfer_id = generate_upload_id();
+    let cancel_flag = register_upload_cancel_token(&transfer_id);
+    let file_name = remote_path
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("downloaded_file")
+        .to_string();
+
+    let result = match get_connection_config(&connection_id) {
+        Ok((protocol_type, config)) => {
+            match cache::get_or_create_operator(&connection_id, &protocol_type, &config) {
                 Ok(operator) => {
                     let file_manager = FileManager::new(operator);
-                    match file_manager
-                        .download(&remote_path, std::path::Path::new(&local_path))
+                    let tx_cb = progress_tx.clone();
+                    let name_cb = file_name.clone();
+                    let tid_cb = transfer_id.clone();
+                    file_manager
+                        .download_with_progress_cancellable(
+                            &remote_path,
+                            std::path::Path::new(&local_path),
+                            move |transferred, total| {
+                                emit_upload_progress(
+                                    &tx_cb,
+                                    UploadProgressPayload {
+                                        transferred,
+                                        total,
+                                        file_name: name_cb.clone(),
+                                        file_index: None,
+                                        file_count: None,
+                                        completed: false,
+                                        error: None,
+                                        uploaded_count: None,
+                                        failed_count: None,
+                                        upload_id: Some(tid_cb.clone()),
+                                        cancelled: None,
+                                    },
+                                );
+                            },
+                            Some(cancel_flag),
+                        )
                         .await
-                    {
-                        Ok(_) => ApiResponse::success(true),
-                        Err(e) => ApiResponse::error(format!("下载文件失败: {}", e)),
-                    }
                 }
-                Err(e) => ApiResponse::error(format!("创建操作符失败: {}", e)),
-            },
-            Err(e) => ApiResponse::error(format!("创建协议失败: {}", e)),
-        },
-        Err(e) => ApiResponse::error(e),
+                Err(e) => Err(Error::new_other(&format!("创建操作符失败: {}", e))),
+            }
+        }
+        Err(e) => Err(Error::new_other(&e)),
+    };
+
+    remove_upload_cancel_token(&transfer_id);
+
+    match result {
+        Ok(_) => {
+            let final_size = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+            emit_upload_progress(
+                &progress_tx,
+                UploadProgressPayload {
+                    transferred: final_size,
+                    total: final_size,
+                    file_name,
+                    file_index: None,
+                    file_count: None,
+                    completed: true,
+                    error: None,
+                    uploaded_count: None,
+                    failed_count: None,
+                    upload_id: Some(transfer_id),
+                    cancelled: Some(false),
+                },
+            );
+            ApiResponse::success(true)
+        }
+        Err(e) if e.is_cancelled() => {
+            emit_upload_progress(
+                &progress_tx,
+                UploadProgressPayload {
+                    transferred: 0,
+                    total: 0,
+                    file_name,
+                    file_index: None,
+                    file_count: None,
+                    completed: true,
+                    error: None,
+                    uploaded_count: None,
+                    failed_count: None,
+                    upload_id: Some(transfer_id),
+                    cancelled: Some(true),
+                },
+            );
+            ApiResponse::error("下载已被用户取消".to_string())
+        }
+        Err(e) => {
+            let msg = format!("下载文件失败: {}", e);
+            emit_upload_progress(
+                &progress_tx,
+                UploadProgressPayload {
+                    transferred: 0,
+                    total: 0,
+                    file_name,
+                    file_index: None,
+                    file_count: None,
+                    completed: true,
+                    error: Some(msg.clone()),
+                    uploaded_count: None,
+                    failed_count: None,
+                    upload_id: Some(transfer_id),
+                    cancelled: Some(false),
+                },
+            );
+            ApiResponse::error(msg)
+        }
     }
 }
 

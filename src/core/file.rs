@@ -1,14 +1,18 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use futures_util::TryStreamExt;
 use log::{debug, info, warn};
 use opendal::{Entry, Metadata, Operator};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 use zip::{write::FileOptions, CompressionMethod, ZipWriter};
@@ -16,8 +20,20 @@ use zip::{write::FileOptions, CompressionMethod, ZipWriter};
 use crate::core::edit_session::RemoteFingerprint;
 use crate::core::error::{Error, Result};
 
-/// 上传分块大小（1MB），用于分块读取并上报进度
+/// 小文件/单流上传分块大小（1 MiB）
 const UPLOAD_CHUNK_SIZE: usize = 1024 * 1024;
+/// S3 等支持多段并发上传后端的启用阈值与分片参数（8 MiB × 4 并发）
+const MULTIPART_UPLOAD_THRESHOLD: u64 = 8 * 1024 * 1024;
+const MULTIPART_UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+const MULTIPART_UPLOAD_CONCURRENCY: usize = 4;
+/// 大文件并发 Range 下载与断点续传参数（≥16 MiB 启用 4 MiB × 4 并发）
+const CONCURRENT_DOWNLOAD_THRESHOLD: u64 = 16 * 1024 * 1024;
+const CONCURRENT_DOWNLOAD_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+const CONCURRENT_DOWNLOAD_CONCURRENCY: usize = 4;
+/// 目录并发上传最大文件并发度（仅对支持并发写的对象存储启用，FTP 保持串行）
+const DIRECTORY_UPLOAD_CONCURRENCY: usize = 3;
+/// 进度回调最小上报间隔，防止高速传输时每 16KB 刷屏 UI 线程
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(80);
 
 /// 本地文件系统的 list 操作不包含大小和修改时间，需要额外 stat。
 /// 限制并发数，避免大目录瞬间产生过多文件系统访问。
@@ -660,27 +676,51 @@ impl FileManager {
 
         progress_callback(0, total_size, &file_name);
 
-        let mut writer = self.operator.writer(&remote_path).await?;
+        let supports_multi = self.operator.info().full_capability().write_can_multi;
+        let use_multipart = supports_multi && total_size >= MULTIPART_UPLOAD_THRESHOLD;
+        let chunk_size = if use_multipart {
+            MULTIPART_UPLOAD_CHUNK_SIZE
+        } else {
+            UPLOAD_CHUNK_SIZE
+        };
 
-        // 上传主体放入闭包，便于在任意步骤失败时统一清理 writer，
-        // 避免远程端（如 S3 multipart）残留未关闭/未提交的写入句柄。
+        let mut writer = if use_multipart {
+            self.operator
+                .writer_with(&remote_path)
+                .chunk(MULTIPART_UPLOAD_CHUNK_SIZE)
+                .concurrent(MULTIPART_UPLOAD_CONCURRENCY)
+                .await?
+        } else {
+            self.operator.writer(&remote_path).await?
+        };
+
+        // 使用 tokio::fs::File 异步读取避免阻塞异步执行器，并按 80ms 节流上报进度
         let upload_result: Result<()> = async {
-            let mut file = File::open(local_path)?;
-            let mut buffer = vec![0u8; UPLOAD_CHUNK_SIZE];
+            let mut file = tokio::fs::File::open(local_path).await?;
             let mut transferred = 0u64;
+            let mut last_emit = Instant::now();
 
             loop {
-                // 取消检查点：在每个分块写入前检查，及时响应用户取消
                 if is_cancelled(&cancel_flag) {
                     return Err(Error::new_cancelled("上传已被用户取消"));
                 }
-                let n = file.read(&mut buffer)?;
-                if n == 0 {
+                let mut buf = BytesMut::with_capacity(chunk_size);
+                while buf.len() < chunk_size {
+                    let n = file.read_buf(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if buf.is_empty() {
                     break;
                 }
-                writer.write(buffer[..n].to_vec()).await?;
-                transferred += n as u64;
-                progress_callback(transferred, total_size, &file_name);
+                let n = buf.len() as u64;
+                writer.write(buf.freeze()).await?;
+                transferred += n;
+                if transferred >= total_size || last_emit.elapsed() >= PROGRESS_THROTTLE_INTERVAL {
+                    progress_callback(transferred, total_size, &file_name);
+                    last_emit = Instant::now();
+                }
             }
             Ok(())
         }
@@ -688,14 +728,18 @@ impl FileManager {
 
         match upload_result {
             Ok(()) => {
-                // 全部写入完成后提交；close 失败视为整体失败
                 writer.close().await?;
-                info!("文件上传成功: {} -> {}", local_path.display(), remote_path);
+                progress_callback(total_size, total_size, &file_name);
+                info!(
+                    "文件上传成功: {} -> {} ({} bytes, multipart={})",
+                    local_path.display(),
+                    remote_path,
+                    total_size,
+                    use_multipart
+                );
                 Ok(())
             }
             Err(e) => {
-                // 主动中止以清理远程端可能残留的 multipart 分片，
-                // abort 本身的错误不覆盖原始上传错误。
                 let _ = writer.abort().await;
                 Err(e)
             }
@@ -772,75 +816,202 @@ impl FileManager {
             }
         }
 
-        for (file_index, (path, remote_path)) in upload_items.into_iter().enumerate() {
-            // 每个文件上传前检查取消标志：取消后不再上传剩余文件
-            if is_cancelled(&cancel_flag) {
-                info!(
-                    "目录上传已被用户取消: {} (已成功 {}/{})",
-                    local_dir_path.display(),
-                    uploaded_count,
-                    file_count
-                );
-                return Err(Error::new_cancelled("上传已被用户取消"));
-            }
+        let file_concurrency =
+            if self.operator.info().full_capability().write_can_multi && file_count > 1 {
+                DIRECTORY_UPLOAD_CONCURRENCY
+            } else {
+                1
+            };
 
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| remote_path.clone());
-
-            match self
-                .upload_with_progress(
-                    &path,
-                    &remote_path,
-                    |transferred, total, _| {
-                        progress_callback(
-                            file_index + 1,
-                            file_count,
-                            transferred,
-                            total,
-                            &file_name,
-                            None,
-                        );
-                    },
-                    cancel_flag.clone(),
-                )
-                .await
-            {
-                Ok(_) => {
-                    uploaded_count += 1;
-                    info!(
-                        "文件上传成功 ({}/{}): {} -> {}",
-                        uploaded_count,
-                        file_count,
-                        path.display(),
-                        remote_path
-                    );
-                }
-                Err(e) if e.is_cancelled() => {
-                    // 单文件上传过程中被取消：停止整个目录上传
+        if file_concurrency == 1 {
+            for (file_index, (path, remote_path)) in upload_items.into_iter().enumerate() {
+                if is_cancelled(&cancel_flag) {
                     info!(
                         "目录上传已被用户取消: {} (已成功 {}/{})",
                         local_dir_path.display(),
                         uploaded_count,
                         file_count
                     );
-                    return Err(e);
+                    return Err(Error::new_cancelled("上传已被用户取消"));
                 }
-                Err(e) => {
-                    // 单文件失败不再静默：通过回调上报错误，让上层提示用户，
-                    // 同时继续上传其余文件以保证目录上传的容错性。
-                    failed_count += 1;
-                    let err_msg = e.to_string();
-                    warn!(
-                        "上传文件失败 ({}/{}): {} -> {}",
-                        file_index + 1,
-                        file_count,
-                        path.display(),
-                        err_msg
-                    );
-                    progress_callback(file_index + 1, file_count, 0, 0, &file_name, Some(&err_msg));
+
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| remote_path.clone());
+
+                match self
+                    .upload_with_progress(
+                        &path,
+                        &remote_path,
+                        |transferred, total, _| {
+                            progress_callback(
+                                file_index + 1,
+                                file_count,
+                                transferred,
+                                total,
+                                &file_name,
+                                None,
+                            );
+                        },
+                        cancel_flag.clone(),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        uploaded_count += 1;
+                        info!(
+                            "文件上传成功 ({}/{}): {} -> {}",
+                            uploaded_count,
+                            file_count,
+                            path.display(),
+                            remote_path
+                        );
+                    }
+                    Err(e) if e.is_cancelled() => {
+                        info!(
+                            "目录上传已被用户取消: {} (已成功 {}/{})",
+                            local_dir_path.display(),
+                            uploaded_count,
+                            file_count
+                        );
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        failed_count += 1;
+                        let err_msg = e.to_string();
+                        warn!(
+                            "上传文件失败 ({}/{}): {} -> {}",
+                            file_index + 1,
+                            file_count,
+                            path.display(),
+                            err_msg
+                        );
+                        progress_callback(
+                            file_index + 1,
+                            file_count,
+                            0,
+                            0,
+                            &file_name,
+                            Some(&err_msg),
+                        );
+                    }
                 }
+            }
+        } else {
+            // S3/对象存储目录上传：启用有界文件级并发（3 路并发），通过 mpsc 通道向非 'static 回调转发进度
+            let sem = Arc::new(Semaphore::new(file_concurrency));
+            let completed_files = Arc::new(AtomicU64::new(0));
+            let (ev_tx, mut ev_rx) =
+                tokio::sync::mpsc::unbounded_channel::<(usize, u64, u64, String, Option<String>)>();
+            let mut join_set: JoinSet<std::result::Result<(), (usize, String, Error)>> =
+                JoinSet::new();
+
+            for (file_index, (path, remote_path)) in upload_items.into_iter().enumerate() {
+                let fm = FileManager::new(self.operator.clone());
+                let sem_c = sem.clone();
+                let done_c = completed_files.clone();
+                let cancel_c = cancel_flag.clone();
+                let tx_c = ev_tx.clone();
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| remote_path.clone());
+
+                join_set.spawn(async move {
+                    let _permit = sem_c.acquire().await.map_err(|_| {
+                        (
+                            file_index,
+                            file_name.clone(),
+                            Error::new_io("upload semaphore closed"),
+                        )
+                    })?;
+                    if is_cancelled(&cancel_c) {
+                        return Err((
+                            file_index,
+                            file_name,
+                            Error::new_cancelled("上传已被用户取消"),
+                        ));
+                    }
+                    let name_inner = file_name.clone();
+                    let done_inner = done_c.clone();
+                    let tx_inner = tx_c.clone();
+                    let res = fm
+                        .upload_with_progress(
+                            &path,
+                            &remote_path,
+                            move |transferred, total, _| {
+                                let idx = (done_inner.load(Ordering::Relaxed) as usize + 1)
+                                    .min(file_count);
+                                let _ = tx_inner.send((
+                                    idx,
+                                    transferred,
+                                    total,
+                                    name_inner.clone(),
+                                    None,
+                                ));
+                            },
+                            cancel_c,
+                        )
+                        .await;
+                    match res {
+                        Ok(()) => {
+                            done_c.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(e) => Err((file_index, file_name, e)),
+                    }
+                });
+            }
+            drop(ev_tx);
+
+            let mut cancelled_err: Option<Error> = None;
+            loop {
+                tokio::select! {
+                    Some((idx, transferred, total, name, err_opt)) = ev_rx.recv() => {
+                        progress_callback(idx, file_count, transferred, total, &name, err_opt.as_deref());
+                    }
+                    joined = join_set.join_next() => {
+                        match joined {
+                            Some(Ok(Ok(()))) => uploaded_count += 1,
+                            Some(Ok(Err((_, _, e)))) if e.is_cancelled() => {
+                                cancelled_err = Some(e);
+                                join_set.abort_all();
+                                break;
+                            }
+                            Some(Ok(Err((idx, name, e)))) => {
+                                failed_count += 1;
+                                let err_msg = e.to_string();
+                                warn!(
+                                    "并发上传文件失败 ({}/{}): {} -> {}",
+                                    idx + 1,
+                                    file_count,
+                                    name,
+                                    err_msg
+                                );
+                                progress_callback(idx + 1, file_count, 0, 0, &name, Some(&err_msg));
+                            }
+                            Some(Err(join_err)) if !join_err.is_cancelled() => {
+                                failed_count += 1;
+                            }
+                            Some(Err(_)) => {}
+                            None => break,
+                        }
+                    }
+                }
+            }
+            while let Ok((idx, transferred, total, name, err_opt)) = ev_rx.try_recv() {
+                progress_callback(
+                    idx,
+                    file_count,
+                    transferred,
+                    total,
+                    &name,
+                    err_opt.as_deref(),
+                );
+            }
+            if let Some(err) = cancelled_err {
+                return Err(err);
             }
         }
 
@@ -909,7 +1080,51 @@ impl FileManager {
         &self,
         remote_path: &str,
         local_path: &Path,
+        progress_callback: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) + Send + Sync,
+    {
+        self.download_with_progress_cancellable(remote_path, local_path, progress_callback, None)
+            .await
+    }
+
+    /// 流式/并发 Range 下载文件，支持取消与大文件断点续传：
+    /// - 大文件（≥16 MiB）自动启用 4 路并发 4 MiB Range 分片写入预分配 `.mpfm-dl.part`，
+    ///   并同步记录 `.mpfm-dl.meta`（ETag + 已完成分片），断网或取消后再次下载自动续传。
+    /// - 小文件走单流顺序下载 + 80ms 进度回调节流。
+    pub async fn download_with_progress_cancellable<F>(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        progress_callback: F,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) + Send + Sync,
+    {
+        self.download_with_options(
+            remote_path,
+            local_path,
+            progress_callback,
+            cancel_flag,
+            CONCURRENT_DOWNLOAD_THRESHOLD,
+            CONCURRENT_DOWNLOAD_CHUNK_SIZE,
+            CONCURRENT_DOWNLOAD_CONCURRENCY,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_with_options<F>(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
         mut progress_callback: F,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        concurrent_threshold: u64,
+        chunk_size: u64,
+        concurrency: usize,
     ) -> Result<()>
     where
         F: FnMut(u64, u64) + Send + Sync,
@@ -918,7 +1133,6 @@ impl FileManager {
 
         let remote_path = normalize_path(remote_path);
 
-        // 检查远程文件是否存在并获取文件大小
         let metadata = match self.operator.stat(&remote_path).await {
             Ok(meta) => meta,
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
@@ -936,12 +1150,32 @@ impl FileManager {
             )));
         }
         let total_size = metadata.content_length();
+        let remote_etag = metadata.etag().map(str::to_string);
 
-        // 创建本地目录（如果需要）
         if let Some(parent) = local_path.parent() {
             if !parent.exists() {
                 std::fs::create_dir_all(parent)?;
             }
+        }
+
+        // 大文件启用并发 Range 分片 + 断点续传
+        let supports_concurrent_range = self.operator.info().full_capability().read
+            && total_size >= concurrent_threshold
+            && chunk_size > 0
+            && concurrency > 1;
+        if supports_concurrent_range {
+            return self
+                .download_concurrent_resumable(
+                    &remote_path,
+                    local_path,
+                    total_size,
+                    remote_etag,
+                    chunk_size,
+                    concurrency,
+                    progress_callback,
+                    cancel_flag,
+                )
+                .await;
         }
 
         let part_path = sibling_temp_path(local_path, "mpfm-dl");
@@ -955,19 +1189,28 @@ impl FileManager {
                 return Ok(());
             }
 
+            progress_callback(0, total_size);
             let reader = self.operator.reader(&remote_path).await?;
             let mut stream = reader.into_stream(0..total_size).await?;
             let mut downloaded = 0u64;
+            let mut last_emit = Instant::now();
 
             while let Some(chunk) = stream.try_next().await? {
+                if is_cancelled(&cancel_flag) {
+                    return Err(Error::new_cancelled("下载已被用户取消"));
+                }
                 for slice in chunk {
                     writer.write_all(slice.as_ref())?;
                     downloaded += slice.len() as u64;
                 }
-                progress_callback(downloaded, total_size);
+                if downloaded >= total_size || last_emit.elapsed() >= PROGRESS_THROTTLE_INTERVAL {
+                    progress_callback(downloaded, total_size);
+                    last_emit = Instant::now();
+                }
             }
 
             writer.flush()?;
+            progress_callback(total_size, total_size);
             Ok(())
         }
         .await;
@@ -991,6 +1234,192 @@ impl FileManager {
                 Err(err)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_concurrent_resumable<F>(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        total_size: u64,
+        remote_etag: Option<String>,
+        chunk_size: u64,
+        concurrency: usize,
+        mut progress_callback: F,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) + Send + Sync,
+    {
+        let (part_path, meta_path) = resumable_download_paths(local_path);
+        let chunk_count = total_size.div_ceil(chunk_size) as usize;
+
+        let mut completed_set = std::collections::HashSet::<usize>::new();
+        if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+            if let Ok(ckpt) = serde_json::from_str::<DownloadCheckpoint>(&raw) {
+                let part_len_ok = std::fs::metadata(&part_path)
+                    .map(|m| m.len() == total_size)
+                    .unwrap_or(false);
+                let etag_ok = match (&ckpt.etag, &remote_etag) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if part_len_ok
+                    && etag_ok
+                    && ckpt.remote_path == remote_path
+                    && ckpt.total_size == total_size
+                    && ckpt.chunk_size == chunk_size
+                {
+                    for idx in ckpt.completed_chunks {
+                        if idx < chunk_count {
+                            completed_set.insert(idx);
+                        }
+                    }
+                    if !completed_set.is_empty() {
+                        info!(
+                            "命中下载断点续传: {} ({}/{} 分片已完成)",
+                            remote_path,
+                            completed_set.len(),
+                            chunk_count
+                        );
+                    }
+                }
+            }
+        }
+
+        let target_file = if completed_set.is_empty() {
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)?;
+            f.set_len(total_size)?;
+            f
+        } else {
+            OpenOptions::new().read(true).write(true).open(&part_path)?
+        };
+        let target_file = Arc::new(target_file);
+
+        let initial_bytes: u64 = completed_set
+            .iter()
+            .map(|&idx| {
+                let start = (idx as u64) * chunk_size;
+                let end = start.saturating_add(chunk_size).min(total_size);
+                end - start
+            })
+            .sum();
+        let downloaded_atomic = Arc::new(AtomicU64::new(initial_bytes));
+        progress_callback(initial_bytes, total_size);
+
+        let remaining_chunks: Vec<usize> = (0..chunk_count)
+            .filter(|idx| !completed_set.contains(idx))
+            .collect();
+
+        let completed_arc = Arc::new(Mutex::new(completed_set));
+        let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+        let mut join_set: JoinSet<std::result::Result<usize, Error>> = JoinSet::new();
+
+        for chunk_idx in remaining_chunks {
+            let op = self.operator.clone();
+            let rp = remote_path.to_string();
+            let file_arc = target_file.clone();
+            let sem_clone = sem.clone();
+            let cancel_clone = cancel_flag.clone();
+            let start = (chunk_idx as u64) * chunk_size;
+            let end = start.saturating_add(chunk_size).min(total_size);
+
+            join_set.spawn(async move {
+                let _permit = sem_clone
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::new_io("download semaphore closed"))?;
+                if is_cancelled(&cancel_clone) {
+                    return Err(Error::new_cancelled("下载已被用户取消"));
+                }
+                let data = op.read_with(&rp).range(start..end).await?.to_vec();
+                if is_cancelled(&cancel_clone) {
+                    return Err(Error::new_cancelled("下载已被用户取消"));
+                }
+                let write_file = file_arc.clone();
+                tokio::task::spawn_blocking(move || write_all_at_offset(&write_file, start, &data))
+                    .await
+                    .map_err(|e| Error::new_io(&format!("写入下载分片任务失败: {}", e)))??;
+                Ok(chunk_idx)
+            });
+        }
+
+        let mut last_emit = Instant::now();
+        let mut first_err: Option<Error> = None;
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(done_idx)) => {
+                    let start = (done_idx as u64) * chunk_size;
+                    let end = start.saturating_add(chunk_size).min(total_size);
+                    let added = end - start;
+                    let now_done = downloaded_atomic.fetch_add(added, Ordering::Relaxed) + added;
+                    {
+                        let mut guard = completed_arc.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.insert(done_idx);
+                        save_download_checkpoint(
+                            &meta_path,
+                            &DownloadCheckpoint {
+                                remote_path: remote_path.to_string(),
+                                total_size,
+                                etag: remote_etag.clone(),
+                                chunk_size,
+                                completed_chunks: guard.iter().copied().collect(),
+                            },
+                        );
+                    }
+                    if now_done >= total_size || last_emit.elapsed() >= PROGRESS_THROTTLE_INTERVAL {
+                        progress_callback(now_done.min(total_size), total_size);
+                        last_emit = Instant::now();
+                    }
+                }
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    join_set.abort_all();
+                    break;
+                }
+                Err(join_err) => {
+                    if !join_err.is_cancelled() && first_err.is_none() {
+                        first_err = Some(Error::new_io(&format!("下载并发任务异常: {}", join_err)));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            let finished_count = completed_arc
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            drop(target_file);
+            if finished_count == 0 {
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&meta_path);
+            }
+            return Err(err);
+        }
+
+        target_file.sync_all()?;
+        drop(target_file);
+        std::fs::rename(&part_path, local_path)?;
+        let _ = std::fs::remove_file(&meta_path);
+        progress_callback(total_size, total_size);
+        info!(
+            "并发 Range 下载成功: {} -> {} ({} 字节, {} 分片)",
+            remote_path,
+            local_path.display(),
+            total_size,
+            chunk_count
+        );
+        Ok(())
     }
 
     /// 删除文件或目录（目录会递归删除）
@@ -1705,6 +2134,72 @@ where
 
     info!("跨连接复制成功: {} -> {}", src_path, dst_path);
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadCheckpoint {
+    remote_path: String,
+    total_size: u64,
+    etag: Option<String>,
+    chunk_size: u64,
+    completed_chunks: Vec<usize>,
+}
+
+fn resumable_download_paths(target: &Path) -> (PathBuf, PathBuf) {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let part_name = format!(".{}.mpfm-dl.part", file_name);
+    let meta_name = format!(".{}.mpfm-dl.meta", file_name);
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            (parent.join(part_name), parent.join(meta_name))
+        }
+        _ => (PathBuf::from(part_name), PathBuf::from(meta_name)),
+    }
+}
+
+fn save_download_checkpoint(meta_path: &Path, ckpt: &DownloadCheckpoint) {
+    if let Ok(json) = serde_json::to_vec(ckpt) {
+        let tmp = meta_path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, meta_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn write_all_at_offset(file: &File, offset: u64, data: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset)?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0usize;
+        while written < data.len() {
+            let n = file.seek_write(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(Error::new_io("Windows seek_write returned 0 bytes"));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.write_all(data)?;
+        Ok(())
+    }
 }
 
 fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
@@ -2733,5 +3228,77 @@ mod tests {
         assert_eq!(sizes.get("b.txt"), Some(&11));
         assert_eq!(sizes.get("c.txt"), Some(&3));
         assert!(enriched.iter().all(|f| f.modified.is_some()));
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_download_resumes_from_checkpoint_and_supports_cancel() {
+        let (operator, _temp_dir) = create_test_operator().await;
+        let payload: Vec<u8> = (0..(512 * 1024 + 77)).map(|i| (i % 239) as u8).collect();
+        operator.write("large.bin", payload.clone()).await.unwrap();
+
+        let fm = FileManager::new(operator);
+        let out_dir = TempDir::new().unwrap();
+        let target = out_dir.path().join("large.bin");
+
+        let chunk_size: u64 = 128 * 1024;
+        let (part_path, meta_path) = resumable_download_paths(&target);
+        let mut partial = vec![0u8; payload.len()];
+        partial[..(2 * chunk_size as usize)].copy_from_slice(&payload[..(2 * chunk_size as usize)]);
+        std::fs::write(&part_path, &partial).unwrap();
+        save_download_checkpoint(
+            &meta_path,
+            &DownloadCheckpoint {
+                remote_path: "large.bin".to_string(),
+                total_size: payload.len() as u64,
+                etag: None,
+                chunk_size,
+                completed_chunks: vec![0, 1],
+            },
+        );
+
+        let mut first_reported: Option<u64> = None;
+        fm.download_with_options(
+            "/large.bin",
+            &target,
+            |done, _total| {
+                if first_reported.is_none() {
+                    first_reported = Some(done);
+                }
+            },
+            None,
+            64 * 1024,
+            chunk_size,
+            4,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            first_reported,
+            Some(2 * chunk_size),
+            "must resume from already completed chunks"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+        assert!(
+            !meta_path.exists(),
+            "checkpoint meta must be removed on completion"
+        );
+
+        let cancel_target = out_dir.path().join("cancelled.bin");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = fm
+            .download_with_options(
+                "/large.bin",
+                &cancel_target,
+                |_, _| {},
+                Some(cancel),
+                64 * 1024,
+                chunk_size,
+                4,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_cancelled());
+        assert!(!cancel_target.exists());
     }
 }
