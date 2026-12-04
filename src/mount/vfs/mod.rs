@@ -722,13 +722,39 @@ impl VfsEngine {
         }
     }
 
-    /// 创建文件（优先在 L3 本地暂存创建，避免立即发空对象请求并完美配合编辑器原子保存）
+    /// 创建文件（兼容覆盖截断语义，供 WebDAV PUT 等显式整文件替换场景调用）
     pub async fn create_file(&self, parent_ino: u64, name: &str) -> VfsResult<VfsAttr> {
+        self.create_file_checked(parent_ino, name, false, true)
+            .await
+    }
+
+    /// 带防覆盖与截断控制的创建文件接口：
+    /// - `fail_if_exists = true`（NFS GUARDED/EXCLUSIVE / `O_CREAT|O_EXCL`）：若目标已存在直接返回 `AlreadyExists`，绝不截断已有内容
+    /// - `truncate_if_exists = false`（NFS UNCHECKED 无 size=0）：若目标文件已存在，保留其现有内容与大小返回属性
+    pub async fn create_file_checked(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        fail_if_exists: bool,
+        truncate_if_exists: bool,
+    ) -> VfsResult<VfsAttr> {
         let parent_path = self.path_of_inode(parent_ino)?;
         let child_path = join_vfs_child(&parent_path, name)
             .ok_or_else(|| VfsError::InvalidInput(name.to_string()))?;
 
         if self.config.ignore_os_junk && is_os_junk_path(&child_path) {
+            let existing = self.getattr_ephemeral_junk(&child_path).ok();
+            if let Some(attr) = existing {
+                if fail_if_exists {
+                    return Err(VfsError::AlreadyExists);
+                }
+                if attr.kind == VfsNodeKind::Directory {
+                    return Err(VfsError::IsDir);
+                }
+                if !truncate_if_exists {
+                    return Ok(attr);
+                }
+            }
             let mut junk = self.junk_store.lock().unwrap_or_else(|p| p.into_inner());
             junk.create_empty(child_path.clone(), false);
             drop(junk);
@@ -736,10 +762,42 @@ impl VfsEngine {
         }
         self.ensure_writable()?;
 
+        // 检查目标是否已存在（避免 GUARDED/EXCLUSIVE 或非截断 UNCHECKED 误清空已有文件）
+        match self.getattr_by_path(&child_path).await {
+            Ok(existing) => {
+                if fail_if_exists {
+                    return Err(VfsError::AlreadyExists);
+                }
+                if existing.kind == VfsNodeKind::Directory {
+                    return Err(VfsError::IsDir);
+                }
+                if !truncate_if_exists {
+                    return Ok(existing);
+                }
+            }
+            Err(VfsError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+
         self.read_cache.invalidate_path(&child_path);
 
         if let Some(spool) = &self.write_spool {
-            let sm = spool.create_new(&child_path)?;
+            let existing_remote = self.getattr_by_path(&child_path).await.ok();
+            let sm = if let Some(rem) = existing_remote {
+                spool
+                    .ensure_materialized(
+                        &self.operator,
+                        &self.read_sem,
+                        &child_path,
+                        true,
+                        rem.etag,
+                        true,
+                    )
+                    .await?;
+                spool.truncate(&child_path, 0)?
+            } else {
+                spool.create_new(&child_path)?
+            };
             let ino = self.alloc_inode(&child_path);
             let attr = VfsAttr::file(ino, sm.size, sm.mtime_secs, false, None);
             self.put_attr_cache(&child_path, attr.clone());

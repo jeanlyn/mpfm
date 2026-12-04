@@ -368,12 +368,18 @@ fn with_mount_config_lock<T>(config_path: &Path, f: impl FnOnce() -> Result<T>) 
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let lock_path = lock_file_path(config_path);
-    let lock_file = OpenOptions::new()
+    let mut lock_opts = OpenOptions::new();
+    lock_opts
         .create(true)
         .read(true)
         .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock_file = lock_opts.open(&lock_path)?;
     lock_file.lock()?;
     let res = f();
     let _ = lock_file.unlock();
@@ -398,10 +404,19 @@ fn write_mounts_atomic(
     let tmp_path = PathBuf::from(tmp_os);
 
     let write_res = (|| -> Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
         drop(f);

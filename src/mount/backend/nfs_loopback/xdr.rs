@@ -10,11 +10,15 @@ pub const RPC_REPLY: u32 = 1;
 pub const RPC_VERSION: u32 = 2;
 
 pub const MSG_ACCEPTED: u32 = 0;
+pub const MSG_DENIED: u32 = 1;
 pub const ACCEPT_SUCCESS: u32 = 0;
 pub const ACCEPT_PROG_UNAVAIL: u32 = 1;
 pub const ACCEPT_PROG_MISMATCH: u32 = 2;
 pub const ACCEPT_PROC_UNAVAIL: u32 = 3;
 pub const ACCEPT_GARBAGE_ARGS: u32 = 4;
+
+pub const REJECT_AUTH_ERROR: u32 = 1;
+pub const AUTH_TOOWEAK: u32 = 5;
 
 pub const AUTH_NONE: u32 = 0;
 pub const AUTH_SYS: u32 = 1;
@@ -163,6 +167,22 @@ impl XdrWriter {
         self.write_u32(0);
         self.write_u32(accept_stat);
     }
+
+    /// 写入 ONC-RPC v2 Auth Denied 头部（拒绝非本用户或弱认证本地连接）
+    pub fn write_rpc_auth_error(&mut self, xid: u32, auth_stat: u32) {
+        self.write_u32(xid);
+        self.write_u32(RPC_REPLY);
+        self.write_u32(MSG_DENIED);
+        self.write_u32(REJECT_AUTH_ERROR);
+        self.write_u32(auth_stat);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcAuthCred {
+    None,
+    Sys { uid: u32, gid: u32 },
+    Other(u32),
 }
 
 #[derive(Debug)]
@@ -171,6 +191,7 @@ pub struct RpcCallHeader {
     pub prog: u32,
     pub vers: u32,
     pub proc_num: u32,
+    pub cred: RpcAuthCred,
 }
 
 pub fn parse_rpc_call_header(reader: &mut XdrReader<'_>) -> VfsResult<RpcCallHeader> {
@@ -192,13 +213,27 @@ pub fn parse_rpc_call_header(reader: &mut XdrReader<'_>) -> VfsResult<RpcCallHea
     let prog = reader.read_u32()?;
     let vers = reader.read_u32()?;
     let proc_num = reader.read_u32()?;
-    let _cred_flavor = reader.skip_opaque_auth()?;
+    let cred_flavor = reader.read_u32()?;
+    let cred_body = reader.read_opaque()?;
+    let cred = match cred_flavor {
+        AUTH_NONE => RpcAuthCred::None,
+        AUTH_SYS => {
+            let mut cr = XdrReader::new(cred_body);
+            let _stamp = cr.read_u32()?;
+            let _machine = cr.read_string()?;
+            let uid = cr.read_u32()?;
+            let gid = cr.read_u32()?;
+            RpcAuthCred::Sys { uid, gid }
+        }
+        other => RpcAuthCred::Other(other),
+    };
     let _verf_flavor = reader.skip_opaque_auth()?;
     Ok(RpcCallHeader {
         xid,
         prog,
         vers,
         proc_num,
+        cred,
     })
 }
 

@@ -35,12 +35,18 @@ fn with_config_lock<T>(config_path: &Path, f: impl FnOnce() -> Result<T>) -> Res
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let lock_path = lock_file_path(config_path);
-    let lock_file = OpenOptions::new()
+    let mut lock_opts = OpenOptions::new();
+    lock_opts
         .create(true)
         .read(true)
         .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock_file = lock_opts.open(&lock_path)?;
     lock_file.lock()?;
 
     let result = f();
@@ -67,10 +73,19 @@ fn write_connections_atomic(
     let tmp_path = PathBuf::from(tmp_os);
 
     let write_res = (|| -> Result<()> {
-        let mut tmp_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         tmp_file.write_all(config_json.as_bytes())?;
         tmp_file.sync_all()?;
         drop(tmp_file);
@@ -311,5 +326,16 @@ mod tests {
             "Desktop FS Renamed"
         );
         assert!(reopened2.get_connection(&id_b).is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("connections.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "connections.json must remain 0600 on Unix");
+        }
     }
 }

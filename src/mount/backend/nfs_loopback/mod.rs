@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{debug, info, warn};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,7 +21,7 @@ use self::xdr::{read_rpc_record, write_rpc_record};
 /// 仅绑定 127.0.0.1 随机高端口的纯 Rust 异步 NFSv3 + MOUNTv3 服务端
 pub async fn start_loopback_server(
     vfs: Arc<VfsEngine>,
-) -> Result<(u16, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+) -> Result<(u16, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| Error::new_io(&format!("绑定本地 NFSv3 环回端口失败: {}", e)))?;
@@ -31,12 +30,8 @@ pub async fn start_loopback_server(
         .map_err(|e| Error::new_io(&format!("获取 NFSv3 监听地址失败: {}", e)))?;
     let port = addr.port();
 
-    let generation = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
-        ^ ((port as u64) << 48);
-    let ctx = Arc::new(NfsContext::new(vfs, generation));
+    let ctx = Arc::new(NfsContext::new(vfs));
+    let mount_token = ctx.mount_token.clone();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     let server_task = tokio::spawn(async move {
@@ -70,7 +65,7 @@ pub async fn start_loopback_server(
         }
     });
 
-    Ok((port, shutdown_tx, server_task))
+    Ok((port, mount_token, shutdown_tx, server_task))
 }
 
 fn is_loopback_peer(peer: &SocketAddr) -> bool {
@@ -110,10 +105,10 @@ pub async fn mount_nfs_loopback(
     created_mount_dir: bool,
 ) -> Result<RunningMount> {
     let read_only = vfs.is_read_only();
-    let (port, shutdown_tx, server_task) = start_loopback_server(vfs.clone()).await?;
+    let (port, mount_token, shutdown_tx, server_task) = start_loopback_server(vfs.clone()).await?;
     let flusher_task = spawn_background_flusher(vfs);
 
-    let mount_res = invoke_os_mount_nfs(port, &mount_point, read_only);
+    let mount_res = invoke_os_mount_nfs(port, &mount_token, &mount_point, read_only);
     if let Err(err) = mount_res {
         let _ = shutdown_tx.send(());
         flusher_task.abort();
@@ -136,8 +131,13 @@ pub async fn mount_nfs_loopback(
     ))
 }
 
-/// 构建安全、防 Finder 卡死的 `mount_nfs` 参数（强制 `soft` + `intr` + 1MB 读写窗口）
-pub fn build_macos_mount_nfs_args(port: u16, mount_point: &Path, read_only: bool) -> Vec<String> {
+/// 构建安全、防 Finder 卡死的 `mount_nfs` 参数（强制 `soft` + `intr` + 1MB 读写窗口 + 随机导出路径）
+pub fn build_macos_mount_nfs_args(
+    port: u16,
+    mount_token: &str,
+    mount_point: &Path,
+    read_only: bool,
+) -> Vec<String> {
     let mut opts = format!(
         "nolocks,vers=3,tcp,soft,intr,timeo=50,retrans=2,rsize=1048576,wsize=1048576,noatime,port={},mountport={}",
         port, port
@@ -148,16 +148,21 @@ pub fn build_macos_mount_nfs_args(port: u16, mount_point: &Path, read_only: bool
     vec![
         "-o".to_string(),
         opts,
-        "127.0.0.1:/".to_string(),
+        format!("127.0.0.1:{}", mount_token),
         mount_point.to_string_lossy().into_owned(),
     ]
 }
 
-fn invoke_os_mount_nfs(port: u16, mount_point: &Path, read_only: bool) -> Result<()> {
+fn invoke_os_mount_nfs(
+    port: u16,
+    mount_token: &str,
+    mount_point: &Path,
+    read_only: bool,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let args = build_macos_mount_nfs_args(port, mount_point, read_only);
-        info!("执行 macOS mount_nfs: mount_nfs {:?}", args);
+        let args = build_macos_mount_nfs_args(port, mount_token, mount_point, read_only);
+        info!("执行 macOS mount_nfs 挂载 {:?}", mount_point);
         let output = Command::new("/sbin/mount_nfs")
             .args(&args)
             .output()
@@ -182,15 +187,10 @@ fn invoke_os_mount_nfs(port: u16, mount_point: &Path, read_only: bool) -> Result
         if read_only {
             opts.push_str(",ro");
         }
+        let remote_spec = format!("127.0.0.1:{}", mount_token);
+        let mp = mount_point.to_string_lossy().into_owned();
         let output = Command::new("mount")
-            .args([
-                "-t",
-                "nfs",
-                "-o",
-                &opts,
-                "127.0.0.1:/",
-                &mount_point.to_string_lossy(),
-            ])
+            .args(["-t", "nfs", "-o", &opts, &remote_spec, &mp])
             .output()
             .map_err(|e| Error::new_io(&format!("调用 mount -t nfs 失败: {}", e)))?;
         if !output.status.success() {
@@ -205,7 +205,7 @@ fn invoke_os_mount_nfs(port: u16, mount_point: &Path, read_only: bool) -> Result
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (port, mount_point, read_only);
+        let _ = (port, mount_token, mount_point, read_only);
         Err(Error::new_config(
             "当前操作系统不支持 NFSv3 Loopback，请切换为默认后端",
         ))
@@ -272,7 +272,9 @@ mod tests {
     use crate::mount::backend::nfs_loopback::protocol::{
         MOUNT_PROGRAM, MOUNT_VERSION, NFS3_OK, NFS_PROGRAM, NFS_VERSION,
     };
-    use crate::mount::backend::nfs_loopback::xdr::{XdrReader, XdrWriter, AUTH_NONE, RPC_CALL, RPC_VERSION};
+    use crate::mount::backend::nfs_loopback::xdr::{
+        XdrReader, XdrWriter, AUTH_NONE, AUTH_SYS, MSG_DENIED, RPC_CALL, RPC_VERSION,
+    };
     use crate::mount::protocol_profile::MountProtocolProfile;
     use crate::mount::vfs::VfsConfig;
     use opendal::services::Fs;
@@ -280,7 +282,22 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
 
-    fn build_rpc_call(xid: u32, prog: u32, vers: u32, proc_num: u32, write_args: impl FnOnce(&mut XdrWriter)) -> Vec<u8> {
+    fn build_rpc_call_sys(
+        xid: u32,
+        prog: u32,
+        vers: u32,
+        proc_num: u32,
+        uid: u32,
+        write_args: impl FnOnce(&mut XdrWriter),
+    ) -> Vec<u8> {
+        let mut cred = XdrWriter::with_capacity(32);
+        cred.write_u32(0); // stamp
+        cred.write_string("localhost");
+        cred.write_u32(uid);
+        cred.write_u32(20);
+        cred.write_u32(0); // aux gids
+        let cred_bytes = cred.into_bytes();
+
         let mut w = XdrWriter::with_capacity(128);
         w.write_u32(xid);
         w.write_u32(RPC_CALL);
@@ -288,8 +305,8 @@ mod tests {
         w.write_u32(prog);
         w.write_u32(vers);
         w.write_u32(proc_num);
-        w.write_u32(AUTH_NONE);
-        w.write_u32(0);
+        w.write_u32(AUTH_SYS);
+        w.write_opaque(&cred_bytes);
         w.write_u32(AUTH_NONE);
         w.write_u32(0);
         write_args(&mut w);
@@ -326,13 +343,38 @@ mod tests {
             },
         ));
 
-        let ctx = Arc::new(NfsContext::new(vfs, 0x1122_3344_5566_7788));
+        let ctx = Arc::new(NfsContext::new(vfs));
+        let owner_uid = ctx.uid;
+        let token = ctx.mount_token.clone();
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(handle_rpc_stream(server, ctx));
 
-        // 1. MOUNTPROC3_MNT("/") -> get root file handle
-        let mnt_req = build_rpc_call(1, MOUNT_PROGRAM, MOUNT_VERSION, 1, |w| {
+        // 0a. Another local UID is rejected at RPC auth layer (MSG_DENIED)
+        let other_uid_req = build_rpc_call_sys(99, MOUNT_PROGRAM, MOUNT_VERSION, 1, owner_uid + 1, |w| {
+            w.write_string(&token);
+        });
+        let other_uid_rep = rpc_roundtrip(&mut client, &other_uid_req).await;
+        let mut r = XdrReader::new(&other_uid_rep);
+        assert_eq!(r.read_u32().unwrap(), 99);
+        assert_eq!(r.read_u32().unwrap(), 1); // REPLY
+        assert_eq!(r.read_u32().unwrap(), MSG_DENIED);
+
+        // 0b. Wrong mount path token "/" is rejected with NFS3ERR_ACCES (13)
+        let wrong_tok_req = build_rpc_call_sys(98, MOUNT_PROGRAM, MOUNT_VERSION, 1, owner_uid, |w| {
             w.write_string("/");
+        });
+        let wrong_tok_rep = rpc_roundtrip(&mut client, &wrong_tok_req).await;
+        let mut r = XdrReader::new(&wrong_tok_rep);
+        assert_eq!(r.read_u32().unwrap(), 98);
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        r.skip_opaque_auth().unwrap();
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), 13); // NFS3ERR_ACCES
+
+        // 1. MOUNTPROC3_MNT(token) -> get 24-byte root file handle
+        let mnt_req = build_rpc_call_sys(1, MOUNT_PROGRAM, MOUNT_VERSION, 1, owner_uid, |w| {
+            w.write_string(&token);
         });
         let mnt_rep = rpc_roundtrip(&mut client, &mnt_req).await;
         let mut r = XdrReader::new(&mnt_rep);
@@ -343,10 +385,10 @@ mod tests {
         assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
         assert_eq!(r.read_u32().unwrap(), NFS3_OK);
         let root_fh = r.read_opaque().unwrap().to_vec();
-        assert_eq!(root_fh.len(), 16);
+        assert_eq!(root_fh.len(), 24);
 
         // 2. NFSPROC3_LOOKUP(root_fh, "hello.txt")
-        let lookup_req = build_rpc_call(2, NFS_PROGRAM, NFS_VERSION, 3, |w| {
+        let lookup_req = build_rpc_call_sys(2, NFS_PROGRAM, NFS_VERSION, 3, owner_uid, |w| {
             w.write_opaque(&root_fh);
             w.write_string("hello.txt");
         });
@@ -361,7 +403,7 @@ mod tests {
         let file_fh = r.read_opaque().unwrap().to_vec();
 
         // 3. NFSPROC3_READ(file_fh, 6, 5) -> "NFSv3"
-        let read_req = build_rpc_call(3, NFS_PROGRAM, NFS_VERSION, 6, |w| {
+        let read_req = build_rpc_call_sys(3, NFS_PROGRAM, NFS_VERSION, 6, owner_uid, |w| {
             w.write_opaque(&file_fh);
             w.write_u64(6);
             w.write_u32(5);
@@ -385,7 +427,7 @@ mod tests {
         assert_eq!(data, b"NFSv3");
 
         // 4. NFSPROC3_ACCESS(root_fh, 0x3f) on read-only mount clears MODIFY/EXTEND/DELETE
-        let acc_req = build_rpc_call(4, NFS_PROGRAM, NFS_VERSION, 4, |w| {
+        let acc_req = build_rpc_call_sys(4, NFS_PROGRAM, NFS_VERSION, 4, owner_uid, |w| {
             w.write_opaque(&root_fh);
             w.write_u32(0x3f);
         });
@@ -403,7 +445,7 @@ mod tests {
         assert_eq!(granted & 0x1c, 0, "read-only mount must clear write/delete access bits");
 
         // 5. NFSPROC3_REMOVE in read-only returns NFS3ERR_ROFS (30)
-        let rm_req = build_rpc_call(5, NFS_PROGRAM, NFS_VERSION, 12, |w| {
+        let rm_req = build_rpc_call_sys(5, NFS_PROGRAM, NFS_VERSION, 12, owner_uid, |w| {
             w.write_opaque(&root_fh);
             w.write_string("hello.txt");
         });
@@ -417,7 +459,7 @@ mod tests {
         assert_eq!(r.read_u32().unwrap(), 30); // NFS3ERR_ROFS
 
         // 6. NFSPROC3_READDIRPLUS lists ., .., .metadata_never_index, hello.txt
-        let rdp_req = build_rpc_call(6, NFS_PROGRAM, NFS_VERSION, 17, |w| {
+        let rdp_req = build_rpc_call_sys(6, NFS_PROGRAM, NFS_VERSION, 17, owner_uid, |w| {
             w.write_opaque(&root_fh);
             w.write_u64(0);
             w.write_fixed(&[0u8; 8]);
@@ -455,13 +497,112 @@ mod tests {
         let _ = server_task.await;
     }
 
+    #[tokio::test]
+    async fn nfs3_create_guarded_and_exclusive_never_truncate_existing_file() {
+        let remote = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
+        std::fs::write(remote.path().join("secret.txt"), b"do-not-truncate").unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let vfs = Arc::new(VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "nfs-rw-create".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: false,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 4 * 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: Some(spool.path().to_path_buf()),
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        ));
+
+        let ctx = Arc::new(NfsContext::new(vfs.clone()));
+        let owner_uid = ctx.uid;
+        let root_fh = ctx.encode_fh(1).to_vec();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(handle_rpc_stream(server, ctx));
+
+        // 1. GUARDED (how=1) on existing file -> NFS3ERR_EXIST (17) & preserves content
+        let guarded_req = build_rpc_call_sys(10, NFS_PROGRAM, NFS_VERSION, 8, owner_uid, |w| {
+            w.write_opaque(&root_fh);
+            w.write_string("secret.txt");
+            w.write_u32(1); // GUARDED
+            // empty sattr3: mode=false, uid=false, gid=false, size=false, atime=0, mtime=0
+            w.write_bool(false);
+            w.write_bool(false);
+            w.write_bool(false);
+            w.write_bool(false);
+            w.write_u32(0);
+            w.write_u32(0);
+        });
+        let rep = rpc_roundtrip(&mut client, &guarded_req).await;
+        let mut r = XdrReader::new(&rep);
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        r.skip_opaque_auth().unwrap();
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), 17); // NFS3ERR_EXIST
+
+        // 2. EXCLUSIVE (how=2) on existing file -> NFS3ERR_EXIST (17)
+        let excl_req = build_rpc_call_sys(11, NFS_PROGRAM, NFS_VERSION, 8, owner_uid, |w| {
+            w.write_opaque(&root_fh);
+            w.write_string("secret.txt");
+            w.write_u32(2); // EXCLUSIVE
+            w.write_fixed(&[1u8; 8]);
+        });
+        let rep2 = rpc_roundtrip(&mut client, &excl_req).await;
+        let mut r = XdrReader::new(&rep2);
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        r.skip_opaque_auth().unwrap();
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), 17); // NFS3ERR_EXIST
+
+        // 3. UNCHECKED (how=0) without size=0 -> OK and still preserves existing content!
+        let unchk_req = build_rpc_call_sys(12, NFS_PROGRAM, NFS_VERSION, 8, owner_uid, |w| {
+            w.write_opaque(&root_fh);
+            w.write_string("secret.txt");
+            w.write_u32(0); // UNCHECKED
+            w.write_bool(false);
+            w.write_bool(false);
+            w.write_bool(false);
+            w.write_bool(false); // size not set
+            w.write_u32(0);
+            w.write_u32(0);
+        });
+        let rep3 = rpc_roundtrip(&mut client, &unchk_req).await;
+        let mut r = XdrReader::new(&rep3);
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        let _ = r.read_u32().unwrap();
+        r.skip_opaque_auth().unwrap();
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), NFS3_OK);
+
+        vfs.flush_all().await.unwrap();
+        assert_eq!(
+            std::fs::read(remote.path().join("secret.txt")).unwrap(),
+            b"do-not-truncate"
+        );
+
+        drop(client);
+        let _ = server_task.await;
+    }
+
     #[test]
     fn macos_mount_nfs_args_include_soft_intr_and_rdonly() {
-        let args = build_macos_mount_nfs_args(41234, Path::new("/Users/me/MPFM/S3"), true);
+        let args = build_macos_mount_nfs_args(41234, "/tokabc", Path::new("/Users/me/MPFM/S3"), true);
         let opts = &args[1];
         assert!(opts.contains("soft"));
         assert!(opts.contains("intr"));
         assert!(opts.contains("rdonly"));
         assert!(opts.contains("port=41234,mountport=41234"));
+        assert_eq!(args[2], "127.0.0.1:/tokabc");
     }
 }

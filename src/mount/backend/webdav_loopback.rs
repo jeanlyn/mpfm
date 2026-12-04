@@ -30,11 +30,63 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+enum HttpReadError {
+    Io(std::io::Error),
+    Status(u16, &'static str),
+}
+
+async fn read_chunked_body<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> std::result::Result<Vec<u8>, HttpReadError> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line).await.map_err(HttpReadError::Io)?;
+        if n == 0 {
+            return Err(HttpReadError::Status(400, "Bad Request"));
+        }
+        let size_hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| HttpReadError::Status(400, "Bad Request"))?;
+        if chunk_len == 0 {
+            // 读取可选 trailer 行直到空行
+            loop {
+                let mut trailer = String::new();
+                let r = reader.read_line(&mut trailer).await.map_err(HttpReadError::Io)?;
+                if r == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(HttpReadError::Status(413, "Payload Too Large"));
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .await
+            .map_err(HttpReadError::Io)?;
+        // 消耗每个 chunk 后的 CRLF
+        let mut crlf = String::new();
+        let r = reader.read_line(&mut crlf).await.map_err(HttpReadError::Io)?;
+        if r == 0 || (crlf != "\r\n" && crlf != "\n") {
+            return Err(HttpReadError::Status(400, "Bad Request"));
+        }
+    }
+}
+
 async fn read_http_request<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
-) -> std::io::Result<Option<HttpRequest>> {
+) -> std::result::Result<Option<HttpRequest>, HttpReadError> {
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
+    let n = reader.read_line(&mut request_line).await.map_err(HttpReadError::Io)?;
     if n == 0 {
         return Ok(None);
     }
@@ -49,7 +101,7 @@ async fn read_http_request<R: AsyncRead + Unpin>(
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let read = reader.read_line(&mut line).await.map_err(HttpReadError::Io)?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -58,21 +110,33 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if content_len > MAX_HTTP_BODY_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "WebDAV request body too large",
-        ));
-    }
-
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).await?;
-    }
+    let body = if let Some(te_raw) = headers.get("transfer-encoding") {
+        let codings: Vec<String> = te_raw
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if codings.len() == 1 && codings[0] == "chunked" {
+            read_chunked_body(reader).await?
+        } else {
+            return Err(HttpReadError::Status(501, "Not Implemented"));
+        }
+    } else if let Some(cl_raw) = headers.get("content-length") {
+        let content_len: usize = cl_raw
+            .trim()
+            .parse()
+            .map_err(|_| HttpReadError::Status(400, "Bad Request"))?;
+        if content_len > MAX_HTTP_BODY_BYTES {
+            return Err(HttpReadError::Status(413, "Payload Too Large"));
+        }
+        let mut buf = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut buf).await.map_err(HttpReadError::Io)?;
+        }
+        buf
+    } else {
+        Vec::new()
+    };
 
     Ok(Some(HttpRequest {
         method,
@@ -109,9 +173,27 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+fn strip_secret_prefix<'a>(decoded_path: &'a str, secret_token: &str) -> Option<&'a str> {
+    if secret_token.is_empty() {
+        return Some(decoded_path);
+    }
+    let expected = format!("/{}", secret_token);
+    if decoded_path == expected {
+        Some("/")
+    } else if let Some(rest) = decoded_path.strip_prefix(&format!("{}/", expected)) {
+        // 返回以 `/` 开头的相对路径
+        let offset = expected.len();
+        let _ = rest;
+        Some(&decoded_path[offset..])
+    } else {
+        None
+    }
+}
+
 pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     vfs: Arc<VfsEngine>,
+    secret_token: Arc<String>,
 ) {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
@@ -119,14 +201,22 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let req = match read_http_request(&mut reader).await {
         Ok(Some(r)) => r,
         Ok(None) => return,
-        Err(err) => {
+        Err(HttpReadError::Status(code, reason)) => {
+            let _ = write_http_response(&mut write_half, code, reason, &[], &[]).await;
+            return;
+        }
+        Err(HttpReadError::Io(err)) => {
             debug!("WebDAV 读取请求失败: {}", err);
             return;
         }
     };
 
     let decoded_path = decode_url_path(&req.target);
-    let vfs_path = match normalize_vfs_path(&decoded_path) {
+    let Some(stripped_path) = strip_secret_prefix(&decoded_path, &secret_token) else {
+        let _ = write_http_response(&mut write_half, 403, "Forbidden", &[], &[]).await;
+        return;
+    };
+    let vfs_path = match normalize_vfs_path(stripped_path) {
         Some(p) => p,
         None => {
             let _ = write_http_response(&mut write_half, 400, "Bad Request", &[], b"Invalid path")
@@ -168,7 +258,7 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
             let mut xml = String::from(
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">",
             );
-            append_propfind_item(&mut xml, &vfs_path, &attr);
+            append_propfind_item(&mut xml, &secret_token, &vfs_path, &attr);
 
             if attr.kind == VfsNodeKind::Directory && depth != "0" {
                 if let Ok(entries) = vfs.readdir(attr.ino).await {
@@ -178,7 +268,7 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         } else {
                             format!("{}/{}", vfs_path, entry.name)
                         };
-                        append_propfind_item(&mut xml, &child_path, &entry.attr);
+                        append_propfind_item(&mut xml, &secret_token, &child_path, &entry.attr);
                     }
                 }
             }
@@ -395,7 +485,11 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 return;
             };
             let dest_path = extract_destination_path(dest_raw);
-            let Some(dest_norm) = normalize_vfs_path(&dest_path) else {
+            let Some(stripped_dest) = strip_secret_prefix(&dest_path, &secret_token) else {
+                let _ = write_http_response(&mut write_half, 403, "Forbidden", &[], &[]).await;
+                return;
+            };
+            let Some(dest_norm) = normalize_vfs_path(stripped_dest) else {
                 let _ = write_http_response(&mut write_half, 400, "Bad Request", &[], &[]).await;
                 return;
             };
@@ -444,9 +538,16 @@ pub async fn handle_webdav_stream<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn append_propfind_item(xml: &mut String, vfs_path: &str, attr: &VfsAttr) {
+fn append_propfind_item(xml: &mut String, secret_token: &str, vfs_path: &str, attr: &VfsAttr) {
     let is_dir = attr.kind == VfsNodeKind::Directory;
-    let href = encode_url_path(vfs_path, is_dir);
+    let rel_href = encode_url_path(vfs_path, is_dir);
+    let href = if secret_token.is_empty() {
+        rel_href
+    } else if rel_href == "/" {
+        format!("/{}/", secret_token)
+    } else {
+        format!("/{}{}", secret_token, rel_href)
+    };
     let modified = format_http_date(attr.mtime_secs);
     xml.push_str("<D:response><D:href>");
     xml.push_str(&escape_xml(&href));
@@ -617,7 +718,7 @@ pub fn pick_free_windows_drive() -> Result<PathBuf> {
 
 pub async fn start_webdav_loopback_server(
     vfs: Arc<VfsEngine>,
-) -> Result<(u16, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+) -> Result<(u16, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| Error::new_io(&format!("绑定本地 WebDAV 端口失败: {}", e)))?;
@@ -625,6 +726,8 @@ pub async fn start_webdav_loopback_server(
         .local_addr()
         .map_err(|e| Error::new_io(&format!("获取本地 WebDAV 端口失败: {}", e)))?
         .port();
+    let secret_token = Arc::new(Uuid::new_v4().simple().to_string());
+    let token_out = (*secret_token).clone();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     let task = tokio::spawn(async move {
@@ -644,8 +747,9 @@ pub async fn start_webdav_loopback_server(
                             }
                             let _ = stream.set_nodelay(true);
                             let v = vfs.clone();
+                            let tok = secret_token.clone();
                             tokio::spawn(async move {
-                                handle_webdav_stream(stream, v).await;
+                                handle_webdav_stream(stream, v, tok).await;
                             });
                         }
                         Err(err) => {
@@ -658,7 +762,7 @@ pub async fn start_webdav_loopback_server(
         }
     });
 
-    Ok((port, shutdown_tx, task))
+    Ok((port, token_out, shutdown_tx, task))
 }
 
 pub async fn mount_webdav_loopback(
@@ -666,10 +770,11 @@ pub async fn mount_webdav_loopback(
     mount_point: PathBuf,
     created_mount_dir: bool,
 ) -> Result<RunningMount> {
-    let (port, shutdown_tx, server_task) = start_webdav_loopback_server(vfs.clone()).await?;
+    let (port, secret_token, shutdown_tx, server_task) =
+        start_webdav_loopback_server(vfs.clone()).await?;
     let flusher_task = spawn_background_flusher(vfs);
 
-    let mount_res = invoke_os_mount_webdav(port, &mount_point);
+    let mount_res = invoke_os_mount_webdav(port, &secret_token, &mount_point);
     if let Err(err) = mount_res {
         let _ = shutdown_tx.send(());
         flusher_task.abort();
@@ -692,7 +797,7 @@ pub async fn mount_webdav_loopback(
     ))
 }
 
-fn invoke_os_mount_webdav(port: u16, mount_point: &Path) -> Result<()> {
+fn invoke_os_mount_webdav(port: u16, secret_token: &str, mount_point: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::process::Command;
@@ -700,8 +805,8 @@ fn invoke_os_mount_webdav(port: u16, mount_point: &Path) -> Result<()> {
             .to_string_lossy()
             .trim_end_matches(['\\', '/'])
             .to_string();
-        let url = format!("http://127.0.0.1:{}/", port);
-        info!("执行 Windows net use: net use {} {}", drive, url);
+        let url = format!("http://127.0.0.1:{}/{}/", port, secret_token);
+        info!("执行 Windows net use 挂载盘符 {}", drive);
         let output = Command::new("net")
             .args(["use", &drive, &url])
             .output()
@@ -719,7 +824,7 @@ fn invoke_os_mount_webdav(port: u16, mount_point: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        let url = format!("http://127.0.0.1:{}/", port);
+        let url = format!("http://127.0.0.1:{}/{}/", port, secret_token);
         let mp = mount_point.to_string_lossy().into_owned();
         let output = Command::new("/sbin/mount_webdav")
             .args([&url, &mp])
@@ -737,7 +842,7 @@ fn invoke_os_mount_webdav(port: u16, mount_point: &Path) -> Result<()> {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (port, mount_point);
+        let _ = (port, secret_token, mount_point);
         Err(Error::new_config(
             "当前平台不支持直接挂载 WebDAV 后端，请使用默认 FUSE 后端",
         ))
@@ -789,9 +894,13 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
 
-    async fn http_call(vfs: Arc<VfsEngine>, raw_req: &[u8]) -> String {
+    async fn http_call(vfs: Arc<VfsEngine>, token: &str, raw_req: &[u8]) -> String {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let srv = tokio::spawn(handle_webdav_stream(server, vfs));
+        let srv = tokio::spawn(handle_webdav_stream(
+            server,
+            vfs,
+            Arc::new(token.to_string()),
+        ));
         client.write_all(raw_req).await.unwrap();
         client.shutdown().await.unwrap();
         let mut resp = Vec::new();
@@ -821,22 +930,34 @@ mod tests {
                 profile: MountProtocolProfile::for_test_backend(),
             },
         ));
+        let tok = "sec123";
 
-        let opt = http_call(vfs.clone(), b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        // Missing/wrong secret token is rejected with 403 Forbidden
+        let unauth = http_call(vfs.clone(), tok, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(unauth.contains("403 Forbidden"));
+
+        let opt = http_call(
+            vfs.clone(),
+            tok,
+            b"OPTIONS /sec123/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
         assert!(opt.contains("200 OK"));
         assert!(opt.contains("MS-Author-Via: DAV"));
 
         let pf = http_call(
             vfs.clone(),
-            b"PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\n\r\n",
+            tok,
+            b"PROPFIND /sec123/ HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\n\r\n",
         )
         .await;
         assert!(pf.contains("207 Multi-Status"));
-        assert!(pf.contains("%E4%B8%AD%E6%96%87%E6%96%87%E6%A1%A3.txt"));
+        assert!(pf.contains("/sec123/%E4%B8%AD%E6%96%87%E6%96%87%E6%A1%A3.txt"));
 
         let get = http_call(
             vfs.clone(),
-            b"GET /%E4%B8%AD%E6%96%87%E6%96%87%E6%A1%A3.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-15\r\n\r\n",
+            tok,
+            b"GET /sec123/%E4%B8%AD%E6%96%87%E6%96%87%E6%A1%A3.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-15\r\n\r\n",
         )
         .await;
         assert!(get.contains("206 Partial Content"));
@@ -846,9 +967,57 @@ mod tests {
         // Read-only rejects PUT with 403 Forbidden
         let put = http_call(
             vfs.clone(),
-            b"PUT /new.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ntest",
+            tok,
+            b"PUT /sec123/new.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ntest",
         )
         .await;
         assert!(put.contains("403 Forbidden"));
+    }
+
+    #[tokio::test]
+    async fn webdav_chunked_put_preserves_full_payload_and_bad_headers_do_not_truncate() {
+        let remote = TempDir::new().unwrap();
+        let spool = TempDir::new().unwrap();
+        std::fs::write(remote.path().join("important.txt"), b"keep-me").unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let vfs = Arc::new(VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "dav-rw".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: false,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 4 * 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: Some(spool.path().to_path_buf()),
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        ));
+        let tok = "tok99";
+
+        // 1. Malformed Content-Length returns 400 and MUST NOT truncate existing file
+        let bad_cl = http_call(
+            vfs.clone(),
+            tok,
+            b"PUT /tok99/important.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: nope\r\n\r\n",
+        )
+        .await;
+        assert!(bad_cl.contains("400 Bad Request"));
+        assert_eq!(
+            std::fs::read(remote.path().join("important.txt")).unwrap(),
+            b"keep-me"
+        );
+
+        // 2. Chunked Transfer-Encoding uploads complete data instead of truncating to 0 bytes
+        let chunked_req = b"PUT /tok99/important.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let resp = http_call(vfs.clone(), tok, chunked_req).await;
+        assert!(resp.contains("201 Created"), "resp was: {}", resp);
+        assert_eq!(
+            std::fs::read(remote.path().join("important.txt")).unwrap(),
+            b"hello world"
+        );
     }
 }

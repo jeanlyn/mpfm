@@ -6,8 +6,9 @@ use crate::mount::vfs::inode::ROOT_INODE;
 use crate::mount::vfs::{VfsAttr, VfsEngine, VfsError, VfsNodeKind, VfsResult};
 
 use super::xdr::{
-    parse_rpc_call_header, XdrReader, XdrWriter, ACCEPT_GARBAGE_ARGS, ACCEPT_PROC_UNAVAIL,
-    ACCEPT_PROG_MISMATCH, ACCEPT_PROG_UNAVAIL, ACCEPT_SUCCESS, AUTH_NONE, AUTH_SYS,
+    parse_rpc_call_header, RpcAuthCred, XdrReader, XdrWriter, ACCEPT_GARBAGE_ARGS,
+    ACCEPT_PROC_UNAVAIL, ACCEPT_PROG_MISMATCH, ACCEPT_PROG_UNAVAIL, ACCEPT_SUCCESS, AUTH_SYS,
+    AUTH_TOOWEAK,
 };
 
 pub const NFS_PROGRAM: u32 = 100003;
@@ -82,10 +83,11 @@ const FSF3_CANSETTIME: u32 = 0x0010;
 const NFS_MAX_IO_SIZE: u32 = 1024 * 1024;
 const NFS_DIR_PREF_SIZE: u32 = 64 * 1024;
 
-/// NFSv3 + MOUNTv3 协议上下文（同端口复用，单实例独占 generation/fsid）
+/// NFSv3 + MOUNTv3 协议上下文（同端口复用，单实例独占 128 位随机句柄密钥与随机挂载路径令牌）
 pub struct NfsContext {
     pub vfs: Arc<VfsEngine>,
-    pub generation: u64,
+    pub fh_secret: [u8; 16],
+    pub mount_token: String,
     pub fsid: u64,
     pub uid: u32,
     pub gid: u32,
@@ -93,38 +95,57 @@ pub struct NfsContext {
 }
 
 impl NfsContext {
-    pub fn new(vfs: Arc<VfsEngine>, generation: u64) -> Self {
+    pub fn new(vfs: Arc<VfsEngine>) -> Self {
         #[cfg(unix)]
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         #[cfg(not(unix))]
         let (uid, gid) = (501u32, 20u32);
 
+        let fh_uuid = uuid::Uuid::new_v4();
+        let fh_secret = *fh_uuid.as_bytes();
+        let mount_token = format!("/{}", uuid::Uuid::new_v4().simple());
+        let fsid = u64::from_be_bytes(fh_secret[0..8].try_into().unwrap());
+        let write_verf: [u8; 8] = fh_secret[8..16].try_into().unwrap();
+
         Self {
             vfs,
-            generation,
-            fsid: generation,
+            fh_secret,
+            mount_token,
+            fsid,
             uid,
             gid,
-            write_verf: generation.to_be_bytes(),
+            write_verf,
         }
     }
 
-    pub fn encode_fh(&self, ino: u64) -> [u8; 16] {
-        let mut fh = [0u8; 16];
-        fh[0..8].copy_from_slice(&self.generation.to_be_bytes());
-        fh[8..16].copy_from_slice(&ino.to_be_bytes());
+    pub fn is_authorized_cred(&self, cred: RpcAuthCred) -> bool {
+        match cred {
+            // 仅允许当前挂载用户本人或内核 root(0) 代发请求，阻止同机其他普通账号借权访问
+            RpcAuthCred::Sys { uid, .. } => uid == self.uid || uid == 0,
+            RpcAuthCred::None | RpcAuthCred::Other(_) => false,
+        }
+    }
+
+    pub fn encode_fh(&self, ino: u64) -> [u8; 24] {
+        let mut fh = [0u8; 24];
+        fh[0..16].copy_from_slice(&self.fh_secret);
+        fh[16..24].copy_from_slice(&ino.to_be_bytes());
         fh
     }
 
     pub fn decode_fh(&self, raw: &[u8]) -> VfsResult<u64> {
-        if raw.len() != 16 {
+        if raw.len() != 24 {
             return Err(VfsError::StaleHandle);
         }
-        let gen = u64::from_be_bytes(raw[0..8].try_into().unwrap());
-        if gen != self.generation {
+        // 常量时间比较 128 位随机密钥，防止猜测文件句柄
+        let mut diff = 0u8;
+        for (a, b) in raw[0..16].iter().zip(self.fh_secret.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
             return Err(VfsError::StaleHandle);
         }
-        Ok(u64::from_be_bytes(raw[8..16].try_into().unwrap()))
+        Ok(u64::from_be_bytes(raw[16..24].try_into().unwrap()))
     }
 }
 
@@ -140,6 +161,13 @@ pub async fn dispatch_rpc(ctx: &NfsContext, payload: &[u8]) -> Vec<u8> {
             return w.into_bytes();
         }
     };
+
+    // 非 NULL 过程强制校验 AUTH_SYS 归属当前挂载用户（防止多用户主机上其他账号访问本机环回端口）
+    if header.proc_num != 0 && !ctx.is_authorized_cred(header.cred) {
+        let mut w = XdrWriter::with_capacity(32);
+        w.write_rpc_auth_error(header.xid, AUTH_TOOWEAK);
+        return w.into_bytes();
+    }
 
     match header.prog {
         MOUNT_PROGRAM => {
@@ -182,7 +210,7 @@ fn handle_mount_v3(
             w.write_rpc_reply_header(xid, ACCEPT_SUCCESS);
         }
         MNTPROC3_MNT => {
-            let _dirpath = match reader.read_string() {
+            let dirpath = match reader.read_string() {
                 Ok(p) => p,
                 Err(_) => {
                     w.write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS);
@@ -190,12 +218,16 @@ fn handle_mount_v3(
                 }
             };
             w.write_rpc_reply_header(xid, ACCEPT_SUCCESS);
+            // 仅接受持有本次挂载随机导出路径令牌的请求，拒绝任意 "/" 枚举挂载
+            if dirpath.trim_end_matches('/') != ctx.mount_token {
+                w.write_u32(NFS3ERR_ACCES);
+                return w.into_bytes();
+            }
             w.write_u32(NFS3_OK);
             let root_fh = ctx.encode_fh(ROOT_INODE);
             w.write_opaque(&root_fh);
-            // 支持 AUTH_NONE (0) 和 AUTH_SYS (1)
-            w.write_u32(2);
-            w.write_u32(AUTH_NONE);
+            // 仅通告 AUTH_SYS，不再接受 AUTH_NONE
+            w.write_u32(1);
             w.write_u32(AUTH_SYS);
         }
         MNTPROC3_DUMP => {
@@ -211,11 +243,8 @@ fn handle_mount_v3(
         }
         MNTPROC3_EXPORT => {
             w.write_rpc_reply_header(xid, ACCEPT_SUCCESS);
-            // 导出根目录 "/"
-            w.write_bool(true);
-            w.write_string("/");
-            w.write_bool(false); // groups: all loopback
-            w.write_bool(false); // end of export list
+            // 不对外枚举导出路径令牌，防止同机其他进程通过 showmount 获取路径
+            w.write_bool(false);
         }
         _ => {
             w.write_rpc_reply_header(xid, ACCEPT_PROC_UNAVAIL);
@@ -463,24 +492,25 @@ async fn handle_nfs_v3(
             }
         }
         NFSPROC3_CREATE => {
-            let parsed = (|| -> VfsResult<(&[u8], String)> {
+            let parsed = (|| -> VfsResult<(&[u8], String, u32, Option<u64>)> {
                 let dir_fh = reader.read_opaque()?;
                 let name = reader.read_string()?;
                 let how = reader.read_u32()?;
-                match how {
+                let req_size = match how {
                     0 | 1 => {
-                        // UNCHECKED | GUARDED -> sattr3
-                        let _ = parse_sattr3(reader);
+                        // UNCHECKED (0) | GUARDED (1) -> sattr3
+                        parse_sattr3(reader)?.size
                     }
                     2 => {
-                        // EXCLUSIVE -> createverf3 (8 bytes)
-                        let _ = reader.read_fixed(8);
+                        // EXCLUSIVE (2) -> createverf3 (8 bytes)
+                        let _ = reader.read_fixed(8)?;
+                        None
                     }
-                    _ => {}
-                }
-                Ok((dir_fh, name))
+                    _ => return Err(VfsError::InvalidInput("invalid CREATE mode".into())),
+                };
+                Ok((dir_fh, name, how, req_size))
             })();
-            let (dir_fh, name) = match parsed {
+            let (dir_fh, name, how, req_size) = match parsed {
                 Ok(v) => v,
                 Err(_) => {
                     w.write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS);
@@ -489,21 +519,38 @@ async fn handle_nfs_v3(
             };
             w.write_rpc_reply_header(xid, ACCEPT_SUCCESS);
             match ctx.decode_fh(dir_fh) {
-                Ok(dir_ino) => match ctx.vfs.create_file(dir_ino, &name).await {
-                    Ok(attr) => {
-                        let dir_attr = ctx.vfs.getattr(dir_ino).await.ok();
-                        w.write_u32(NFS3_OK);
-                        w.write_bool(true);
-                        w.write_opaque(&ctx.encode_fh(attr.ino));
-                        write_post_op_attr(&mut w, ctx, Some(&attr));
-                        write_wcc_data(&mut w, ctx, dir_attr.as_ref());
+                Ok(dir_ino) => {
+                    // RFC 1813 §3.3.8:
+                    // - GUARDED(1) / EXCLUSIVE(2): 已存在必须返回 NFS3ERR_EXIST，绝不能截断已有文件
+                    // - UNCHECKED(0): 已存在文件仅在显式指定 size=0 时才截断
+                    let fail_if_exists = how == 1 || how == 2;
+                    let truncate_if_exists = how == 0 && req_size == Some(0);
+                    let create_res = ctx
+                        .vfs
+                        .create_file_checked(dir_ino, &name, fail_if_exists, truncate_if_exists)
+                        .await;
+                    let final_res = match (create_res, req_size) {
+                        (Ok(attr), Some(sz)) if sz > 0 && attr.size != sz => {
+                            ctx.vfs.truncate(attr.ino, sz).await
+                        }
+                        (other, _) => other,
+                    };
+                    match final_res {
+                        Ok(attr) => {
+                            let dir_attr = ctx.vfs.getattr(dir_ino).await.ok();
+                            w.write_u32(NFS3_OK);
+                            w.write_bool(true);
+                            w.write_opaque(&ctx.encode_fh(attr.ino));
+                            write_post_op_attr(&mut w, ctx, Some(&attr));
+                            write_wcc_data(&mut w, ctx, dir_attr.as_ref());
+                        }
+                        Err(e) => {
+                            let dir_attr = ctx.vfs.getattr(dir_ino).await.ok();
+                            w.write_u32(vfs_err_to_nfs3(&e));
+                            write_wcc_data(&mut w, ctx, dir_attr.as_ref());
+                        }
                     }
-                    Err(e) => {
-                        let dir_attr = ctx.vfs.getattr(dir_ino).await.ok();
-                        w.write_u32(vfs_err_to_nfs3(&e));
-                        write_wcc_data(&mut w, ctx, dir_attr.as_ref());
-                    }
-                },
+                }
                 Err(e) => {
                     w.write_u32(vfs_err_to_nfs3(&e));
                     write_wcc_data(&mut w, ctx, None);
