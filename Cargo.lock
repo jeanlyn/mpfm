@@ -4567,6 +4567,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "bytes",
  "calamine",
  "chrono",
  "clap",
@@ -4579,7 +4580,9 @@ dependencies = [
  "gpui-tray",
  "hmac",
  "http",
+ "icu_normalizer",
  "image",
+ "libc",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

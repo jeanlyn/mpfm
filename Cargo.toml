@@ -60,6 +60,8 @@ sha2 = "0.10"
 hmac = "0.12"
 zip = "0.6"
 http = "1"
+bytes = "1.10"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # GPUI Desktop dependencies
@@ -71,6 +73,9 @@ csv = { version = "1.3", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 roxmltree = { version = "0.20", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico", "tiff"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }

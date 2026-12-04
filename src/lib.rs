@@ -13,6 +13,7 @@ pub mod commands;
 pub mod core;
 #[cfg(feature = "desktop")]
 pub mod gui;
+pub mod mount;
 pub mod protocols;
 pub mod utils;
 

@@ -3,6 +3,7 @@ pub mod edit_session;
 pub mod editor_registry;
 pub mod error;
 pub mod file;
+pub mod mount_config;
 pub mod paths;
 pub mod updater;
 

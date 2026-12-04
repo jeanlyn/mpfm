@@ -31,6 +31,45 @@ pub fn app_local_data_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "无法获取本地数据目录".to_string())
 }
 
+/// 默认本地挂载根目录：
+/// - macOS / Linux / Windows(目录模式): `~/MPFM`
+pub fn default_mount_root() -> Result<PathBuf, String> {
+    dirs::home_dir()
+        .map(|h| h.join("MPFM"))
+        .ok_or_else(|| "无法获取用户主目录".to_string())
+}
+
+/// 本地挂载配置文件路径 (`mounts.json`)
+pub fn mount_configs_path() -> Result<PathBuf, String> {
+    Ok(app_config_dir()?.join("mounts.json"))
+}
+
+/// 活跃挂载状态记录文件路径 (`active-mounts.json`，用于崩溃后残留挂载清理)
+pub fn active_mounts_state_path() -> Result<PathBuf, String> {
+    Ok(app_local_data_dir()?.join("active-mounts.json"))
+}
+
+/// 本地挂载分块读缓存根目录 (`mount-cache/`)
+pub fn mount_cache_dir() -> Result<PathBuf, String> {
+    Ok(app_local_data_dir()?.join("mount-cache"))
+}
+
+/// 本地挂载写回暂存根目录 (`mount-spool/`)
+pub fn mount_spool_dir() -> Result<PathBuf, String> {
+    Ok(app_local_data_dir()?.join("mount-spool"))
+}
+
+/// 确保私有目录存在，并在 Unix 上强制设置 0o700 权限
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
 /// 旧版 Tauri 应用配置目录 (`com.mpfm.app`)
 pub fn legacy_tauri_config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join(LEGACY_TAURI_IDENTIFIER))
