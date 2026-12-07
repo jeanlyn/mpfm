@@ -97,6 +97,10 @@ pub struct NfsContext {
 
 impl NfsContext {
     pub fn new(vfs: Arc<VfsEngine>) -> Self {
+        Self::with_volume_name(vfs, "MPFM")
+    }
+
+    pub fn with_volume_name(vfs: Arc<VfsEngine>, volume_name: &str) -> Self {
         #[cfg(unix)]
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         #[cfg(not(unix))]
@@ -104,7 +108,10 @@ impl NfsContext {
 
         let fh_uuid = uuid::Uuid::new_v4();
         let fh_secret = *fh_uuid.as_bytes();
-        let mount_token = format!("/{}", uuid::Uuid::new_v4().simple());
+        // macOS Finder 取 NFS 导出路径的最后一级目录名作为卷显示名：
+        // 将导出路径构造为 `/<128位随机令牌>/<可读卷名>`，既保留令牌防枚举鉴权，又让 Finder 直观显示连接名而非一串 UUID。
+        let clean_label = sanitize_export_volume_label(volume_name);
+        let mount_token = format!("/{}/{}", uuid::Uuid::new_v4().simple(), clean_label);
         let fsid = u64::from_be_bytes(fh_secret[0..8].try_into().unwrap());
         let write_verf: [u8; 8] = fh_secret[8..16].try_into().unwrap();
 
@@ -147,6 +154,20 @@ impl NfsContext {
             return Err(VfsError::StaleHandle);
         }
         Ok(u64::from_be_bytes(raw[16..24].try_into().unwrap()))
+    }
+}
+
+pub(crate) fn sanitize_export_volume_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '\0') && !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "MPFM".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 

@@ -996,8 +996,13 @@ fn invoke_os_mount_webdav(port: u16, secret_token: &str, mount_point: &Path) -> 
         use std::process::Command;
         let url = format!("http://127.0.0.1:{}/{}/", port, secret_token);
         let mp = mount_point.to_string_lossy().into_owned();
+        let vol_name = mount_point
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("MPFM");
         let output = Command::new("/sbin/mount_webdav")
-            .args([&url, &mp])
+            .args(["-v", vol_name, &url, &mp])
             .output()
             .map_err(|e| Error::new_io(&format!("调用 mount_webdav 失败: {}", e)))?;
         if !output.status.success() {

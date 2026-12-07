@@ -27,6 +27,18 @@ pub async fn start_loopback_server(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 )> {
+    start_loopback_server_with_name(vfs, "MPFM").await
+}
+
+pub async fn start_loopback_server_with_name(
+    vfs: Arc<VfsEngine>,
+    volume_name: &str,
+) -> Result<(
+    u16,
+    String,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| Error::new_io(&format!("绑定本地 NFSv3 环回端口失败: {}", e)))?;
@@ -35,7 +47,7 @@ pub async fn start_loopback_server(
         .map_err(|e| Error::new_io(&format!("获取 NFSv3 监听地址失败: {}", e)))?;
     let port = addr.port();
 
-    let ctx = Arc::new(NfsContext::new(vfs));
+    let ctx = Arc::new(NfsContext::with_volume_name(vfs, volume_name));
     let mount_token = ctx.mount_token.clone();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -110,7 +122,13 @@ pub async fn mount_nfs_loopback(
     created_mount_dir: bool,
 ) -> Result<RunningMount> {
     let read_only = vfs.is_read_only();
-    let (port, mount_token, shutdown_tx, server_task) = start_loopback_server(vfs.clone()).await?;
+    let volume_name = mount_point
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("MPFM")
+        .to_string();
+    let (port, mount_token, shutdown_tx, server_task) =
+        start_loopback_server_with_name(vfs.clone(), &volume_name).await?;
     let (flusher_stop_tx, flusher_task) = spawn_background_flusher(vfs);
 
     let mount_res = invoke_os_mount_nfs(port, &mount_token, &mount_point, read_only);
@@ -700,13 +718,48 @@ mod tests {
 
     #[test]
     fn macos_mount_nfs_args_include_soft_intr_and_rdonly() {
-        let args =
-            build_macos_mount_nfs_args(41234, "/tokabc", Path::new("/Users/me/MPFM/S3"), true);
+        let args = build_macos_mount_nfs_args(
+            41234,
+            "/tokabc/DSP_S3",
+            Path::new("/Users/me/MPFM/DSP_S3"),
+            true,
+        );
         let opts = &args[1];
         assert!(opts.contains("soft"));
         assert!(opts.contains("intr"));
         assert!(opts.contains("rdonly"));
         assert!(opts.contains("port=41234,mountport=41234"));
-        assert_eq!(args[2], "127.0.0.1:/tokabc");
+        assert_eq!(args[2], "127.0.0.1:/tokabc/DSP_S3");
+    }
+
+    #[test]
+    fn nfs_context_export_path_embeds_secret_token_and_readable_volume_name() {
+        let remote = TempDir::new().unwrap();
+        let op = Operator::new(Fs::default().root(&remote.path().to_string_lossy()))
+            .unwrap()
+            .finish();
+        let vfs = Arc::new(VfsEngine::new(
+            op,
+            VfsConfig {
+                connection_id: "vol-name-test".to_string(),
+                sub_prefix: "/".to_string(),
+                read_only: true,
+                ignore_os_junk: true,
+                dir_cache_ttl: Duration::from_secs(60),
+                read_cache_max_bytes: 1024 * 1024,
+                read_cache_dir: None,
+                write_spool_dir: None,
+                profile: MountProtocolProfile::for_test_backend(),
+            },
+        ));
+
+        let ctx = NfsContext::with_volume_name(vfs.clone(), "DSP_S3");
+        let segments: Vec<&str> = ctx.mount_token.trim_start_matches('/').split('/').collect();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].len(), 32);
+        assert_eq!(segments[1], "DSP_S3");
+
+        let sanitized = NfsContext::with_volume_name(vfs, "a/b:c");
+        assert!(sanitized.mount_token.ends_with("/abc"));
     }
 }
