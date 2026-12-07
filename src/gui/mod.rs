@@ -465,9 +465,31 @@ fn register_global_actions(cx: &mut App) {
     });
 
     cx.on_action(|_: &UnmountAllMounts, cx| {
-        dispatch_to_app(cx, false, |app, window, cx| {
-            app.unmount_all_mounts_flow(false, window, cx);
-        });
+        let has_window = cx
+            .try_global::<MainWindowState>()
+            .and_then(|s| s.window)
+            .is_some();
+        if has_window {
+            dispatch_to_app(cx, false, |app, window, cx| {
+                app.unmount_all_mounts_flow(false, window, cx);
+            });
+        } else {
+            let rx =
+                spawn_tokio(
+                    async move { crate::commands::mount::unmount_all_connections(false).await },
+                );
+            cx.spawn(async move |cx| {
+                let _ = rx.recv().await;
+                cx.update(|cx| {
+                    let latest = crate::commands::mount::list_active_mounts();
+                    cx.update_global::<MenuBarSnapshot, _>(|snap, _| {
+                        snap.active_mounts = latest;
+                    });
+                    sync_menus_and_tray(cx);
+                });
+            })
+            .detach();
+        }
     });
 
     cx.on_action(|action: &MountConnectionAction, cx| {
@@ -479,16 +501,124 @@ fn register_global_actions(cx: &mut App) {
 
     cx.on_action(|action: &UnmountConnectionAction, cx| {
         let cid = action.connection_id.clone();
-        dispatch_to_app(cx, false, move |app, window, cx| {
-            app.unmount_connection_flow(&cid, false, window, cx);
-        });
+        let has_window = cx
+            .try_global::<MainWindowState>()
+            .and_then(|s| s.window)
+            .is_some();
+        if has_window {
+            dispatch_to_app(cx, false, move |app, window, cx| {
+                app.unmount_connection_flow(&cid, false, window, cx);
+            });
+        } else {
+            let rx =
+                spawn_tokio(
+                    async move { crate::commands::mount::unmount_connection(cid, false).await },
+                );
+            cx.spawn(async move |cx| {
+                if let Ok(Err(err)) = rx.recv().await {
+                    log::warn!("后台安全弹出挂载失败: {}", err);
+                }
+                cx.update(|cx| {
+                    let latest = crate::commands::mount::list_active_mounts();
+                    cx.update_global::<MenuBarSnapshot, _>(|snap, _| {
+                        snap.active_mounts = latest;
+                    });
+                    sync_menus_and_tray(cx);
+                });
+            })
+            .detach();
+        }
     });
 
     cx.on_action(|action: &RevealMountAction, cx| {
         let cid = action.connection_id.clone();
-        dispatch_to_app(cx, false, move |app, window, cx| {
-            app.reveal_mount_by_connection(&cid, window, cx);
+        // 直接从 MountManager 查询最新挂载路径并在后台线程唤起 Finder/文件管理器，
+        // 不依赖主窗口是否显示，也不会阻塞 GPUI 主事件循环。
+        let mount_point = crate::commands::mount::list_active_mounts()
+            .into_iter()
+            .find(|m| m.connection_id == cid)
+            .map(|m| m.mount_point);
+        let Some(mp) = mount_point else {
+            log::warn!("未能找到连接 {} 的活跃挂载点", cid);
+            return;
+        };
+        let rx = spawn_tokio(async move {
+            tokio::task::spawn_blocking(move || {
+                crate::commands::mount::reveal_mount_in_file_manager(&mp)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
         });
+        cx.spawn(async move |cx| {
+            if let Ok(Err(err)) = rx.recv().await {
+                log::warn!("在文件管理器中打开挂载目录失败: {}", err);
+                cx.update(|cx| {
+                    dispatch_to_app(cx, false, move |_app, window, cx| {
+                        MpfmApp::notify_error(err, window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    });
+
+    cx.on_action(|action: &CopyMountPathAction, cx| {
+        let cid = action.connection_id.clone();
+        if let Some(m) = crate::commands::mount::list_active_mounts()
+            .into_iter()
+            .find(|m| m.connection_id == cid)
+        {
+            let text = m.mount_point.display().to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            dispatch_to_app(cx, false, move |app, window, cx| {
+                let msg = match app.lang {
+                    Lang::Zh => format!("已复制挂载路径: {}", text),
+                    Lang::En => format!("Copied mount path: {}", text),
+                };
+                MpfmApp::notify_info(msg, window, cx);
+            });
+        }
+    });
+
+    cx.on_action(|action: &RefreshMountCacheAction, cx| {
+        let cid = action.connection_id.clone();
+        crate::commands::mount::refresh_mount_cache(&cid);
+        dispatch_to_app(cx, false, |app, window, cx| {
+            MpfmApp::notify_info(
+                Strings(app.lang).pick("已刷新挂载目录缓存", "Refreshed mount metadata cache"),
+                window,
+                cx,
+            );
+        });
+    });
+
+    cx.on_action(|action: &FlushMountAction, cx| {
+        let cid = action.connection_id.clone();
+        let has_window = cx
+            .try_global::<MainWindowState>()
+            .and_then(|s| s.window)
+            .is_some();
+        if has_window {
+            dispatch_to_app(cx, false, move |app, window, cx| {
+                app.flush_mount_flow(&cid, window, cx);
+            });
+        } else {
+            let rx = spawn_tokio(async move { crate::commands::mount::flush_mount(cid).await });
+            cx.spawn(async move |cx| {
+                if let Ok(Err(err)) = rx.recv().await {
+                    log::warn!("后台同步挂载写回队列失败: {}", err);
+                }
+                cx.update(|cx| {
+                    let latest = crate::commands::mount::list_active_mounts();
+                    cx.update_global::<MenuBarSnapshot, _>(|snap, _| {
+                        snap.active_mounts = latest;
+                    });
+                    sync_menus_and_tray(cx);
+                });
+            })
+            .detach();
+        }
     });
 
     cx.on_action(|action: &OpenMountOptionsAction, cx| {

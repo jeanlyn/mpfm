@@ -62,10 +62,31 @@ impl MpfmApp {
             cx.background_executor().timer(interval).await;
             let updated = this.update(cx, |app, cx| {
                 let latest = mount_cmd::list_active_mounts();
-                let changed = latest.len() != app.active_mounts.len() || !latest.is_empty();
-                if changed {
+                let structural_changed = latest.len() != app.active_mounts.len()
+                    || latest.iter().zip(app.active_mounts.iter()).any(|(a, b)| {
+                        a.connection_id != b.connection_id
+                            || a.status != b.status
+                            || a.read_only != b.read_only
+                            || a.mount_point != b.mount_point
+                            || a.metrics.pending_uploads != b.metrics.pending_uploads
+                            || a.metrics.active_uploads != b.metrics.active_uploads
+                            || a.metrics.failed_uploads != b.metrics.failed_uploads
+                            || a.metrics.conflicts.len() != b.metrics.conflicts.len()
+                    });
+                let live_uploading = latest.iter().any(|m| m.metrics.active_uploads > 0);
+                let metrics_changed = app.mounts_popover_open
+                    && latest.iter().zip(app.active_mounts.iter()).any(|(a, b)| {
+                        a.metrics.bytes_read != b.metrics.bytes_read
+                            || a.metrics.bytes_written != b.metrics.bytes_written
+                            || a.metrics.cache_hits != b.metrics.cache_hits
+                            || a.metrics.cache_misses != b.metrics.cache_misses
+                    });
+
+                if structural_changed || live_uploading || metrics_changed {
                     app.active_mounts = latest;
-                    app.sync_menu_bar_snapshot(cx);
+                    if structural_changed || live_uploading {
+                        app.sync_menu_bar_snapshot(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -127,8 +148,8 @@ impl MpfmApp {
             return;
         }
 
-        if let Some(existing) = self.active_mount_for(connection_id).cloned() {
-            let _ = mount_cmd::reveal_mount_in_file_manager(&existing.mount_point);
+        if self.active_mount_for(connection_id).is_some() {
+            self.reveal_mount_by_connection(connection_id, window, cx);
             return;
         }
 
@@ -229,8 +250,16 @@ impl MpfmApp {
             return;
         }
 
+        self.mounts_popover_open = false;
+        self.edit_sessions_popover_open = false;
+        self.command_palette_open = false;
+        cx.notify();
+
         let initial = mount_cmd::load_mount_config_for_connection(&conn.id, &conn.name);
-        let is_currently_mounted = self.active_mount_for(&conn.id).is_some();
+        let is_currently_mounted = self.active_mount_for(&conn.id).is_some()
+            || mount_cmd::list_active_mounts()
+                .iter()
+                .any(|m| m.connection_id == conn.id);
         let entity = cx.entity().clone();
         let lang = self.lang;
         let conn_id = conn.id.clone();
@@ -627,28 +656,81 @@ impl MpfmApp {
                                     }
                                 }),
                         )
-                        .when(!is_currently_mounted, |footer| {
-                            footer.child(
-                                Button::new("mount-opt-save-mount")
-                                    .primary()
-                                    .small()
-                                    .icon(lucide("hard-drive"))
-                                    .label(st.pick("保存并挂载", "Save & Mount"))
-                                    .on_click(move |_, window, cx| {
-                                        let entry = build_for_mount(cx);
-                                        if let Err(err) = mount_cmd::save_mount_config(entry.clone()) {
-                                            Self::notify_error(err, window, cx);
-                                            return;
-                                        }
-                                        window.close_dialog(cx);
-                                        ent_mount.update(cx, |app, cx| {
+                        .child(
+                            Button::new("mount-opt-save-mount")
+                                .primary()
+                                .small()
+                                .icon(lucide(if is_currently_mounted {
+                                    "refresh-cw"
+                                } else {
+                                    "hard-drive"
+                                }))
+                                .label(if is_currently_mounted {
+                                    st.pick("保存并重新挂载", "Save & Remount")
+                                } else {
+                                    st.pick("保存并挂载", "Save & Mount")
+                                })
+                                .on_click(move |_, window, cx| {
+                                    let entry = build_for_mount(cx);
+                                    if let Err(err) = mount_cmd::save_mount_config(entry.clone()) {
+                                        Self::notify_error(err, window, cx);
+                                        return;
+                                    }
+                                    window.close_dialog(cx);
+                                    ent_mount.update(cx, |app, cx| {
+                                        if is_currently_mounted {
+                                            app.remount_connection_with_config(entry, window, cx);
+                                        } else {
                                             app.execute_mount_connection(entry, window, cx);
-                                        });
-                                    }),
-                            )
-                        }),
+                                        }
+                                    });
+                                }),
+                        ),
                 )
         });
+    }
+
+    /// 先安全卸载当前挂载，再用最新配置立即重新挂载（用于切换 RO/RW、路径前缀等场景）
+    pub fn remount_connection_with_config(
+        &mut self,
+        cfg: MountConfigEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cid = cfg.connection_id.clone();
+        let name = self
+            .active_mount_for(&cid)
+            .map(|m| m.connection_name.clone())
+            .unwrap_or_else(|| cfg.mount_name.clone());
+        let lang = self.lang;
+        Self::notify_info(
+            match lang {
+                Lang::Zh => format!("正在重新挂载 \"{}\"...", name),
+                Lang::En => format!("Remounting \"{}\"...", name),
+            },
+            window,
+            cx,
+        );
+
+        let rx = spawn_tokio({
+            let cid = cid.clone();
+            async move { mount_cmd::unmount_connection(cid, false).await }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| match res {
+                    Ok(()) => {
+                        app.refresh_active_mounts(cx);
+                        app.execute_mount_connection(cfg, window, cx);
+                    }
+                    Err(err) => {
+                        app.refresh_active_mounts(cx);
+                        app.open_force_unmount_confirm_dialog(cid, name, err, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// 安全卸载流程（若被 Finder/终端占用，提供清晰的“强制安全弹出”二次确认）
@@ -708,6 +790,10 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 若由状态栏托盘在隐藏主窗口状态下触发「安全弹出」且卷正被占用，必须唤起主窗口让用户看到强制弹出确认弹窗
+        cx.activate(true);
+        window.activate_window();
+
         let entity = cx.entity().clone();
         let lang = self.lang;
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -820,11 +906,38 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(m) = self.active_mount_for(connection_id) {
-            if let Err(err) = mount_cmd::reveal_mount_in_file_manager(&m.mount_point) {
-                Self::notify_error(err, window, cx);
+        let mount_point = self
+            .active_mount_for(connection_id)
+            .map(|m| m.mount_point.clone())
+            .or_else(|| {
+                mount_cmd::list_active_mounts()
+                    .into_iter()
+                    .find(|m| m.connection_id == connection_id)
+                    .map(|m| m.mount_point)
+            });
+        let Some(mp) = mount_point else {
+            Self::notify_warning(
+                Strings(self.lang).pick("未找到该连接的活跃挂载点", "Active mount not found"),
+                window,
+                cx,
+            );
+            return;
+        };
+
+        let rx = spawn_tokio(async move {
+            tokio::task::spawn_blocking(move || mount_cmd::reveal_mount_in_file_manager(&mp))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+        });
+        cx.spawn_in(window, async move |_this, cx| {
+            if let Ok(Err(err)) = rx.recv().await {
+                let _ = cx.update(|window, cx| {
+                    Self::notify_error(err, window, cx);
+                });
             }
-        }
+        })
+        .detach();
     }
 
     pub fn copy_mount_path(
@@ -833,8 +946,17 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(m) = self.active_mount_for(connection_id) {
-            let text = m.mount_point.display().to_string();
+        let mount_point = self
+            .active_mount_for(connection_id)
+            .map(|m| m.mount_point.clone())
+            .or_else(|| {
+                mount_cmd::list_active_mounts()
+                    .into_iter()
+                    .find(|m| m.connection_id == connection_id)
+                    .map(|m| m.mount_point)
+            });
+        if let Some(mp) = mount_point {
+            let text = mp.display().to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             Self::notify_info(
                 match self.lang {

@@ -555,12 +555,38 @@ fn resolve_target_mount_point(
 
 /// 在系统文件管理器（macOS Finder / Windows Explorer / Linux xdg-open）中打开挂载目录
 pub fn reveal_in_os_file_manager(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(Error::new_not_found(&format!(
+            "挂载目录不存在或已卸载: {}",
+            path.display()
+        )));
+    }
+
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        // 使用绝对路径 `/usr/bin/open` 并显式指定 `-a Finder`，确保从后台菜单栏点击时也能可靠打开目录并把 Finder 唤起到前台
+        let open_bin = if Path::new("/usr/bin/open").exists() {
+            "/usr/bin/open"
+        } else {
+            "open"
+        };
+        let output = Command::new(open_bin)
+            .args(["-a", "Finder"])
             .arg(path)
-            .spawn()
+            .output()
             .map_err(|e| Error::new_io(&format!("在 Finder 中打开失败: {}", e)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(Error::new_io(&format!(
+                "在 Finder 中打开 {} 失败: {}",
+                path.display(),
+                if stderr.is_empty() {
+                    format!("exit status {}", output.status)
+                } else {
+                    stderr
+                }
+            )));
+        }
         Ok(())
     }
     #[cfg(target_os = "windows")]

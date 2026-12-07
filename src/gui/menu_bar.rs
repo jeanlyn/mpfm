@@ -22,13 +22,94 @@ pub struct MenuBarSnapshot {
     pub groups: Vec<DirectoryGroup>,
     pub active_sessions: Vec<EditSessionResult>,
     pub active_mounts: Vec<ActiveMountInfo>,
+    /// 含百分比的动态提示（仅用于托盘 tooltip，不触发 NSMenu 重建）
     pub transfer_summary: Option<String>,
+    /// 稳定菜单文案（不含频繁跳动的百分比，防止大文件传输期间刷新菜单导致点击失效）
+    pub transfer_menu_label: Option<String>,
     pub transfer_percent: Option<u8>,
     pub has_active_transfer: bool,
     pub available_update: Option<String>,
 }
 
 impl Global for MenuBarSnapshot {}
+
+/// 决定原生菜单栏与系统托盘菜单结构的指纹：
+/// 排除高频变化的吞吐计数（bytes_read/bytes_written/cache_hits/transfer_percent），
+/// 避免 1-2s 指标轮询不断调用 `tray.refresh_menu()` 清空已打开 `NSMenu` 的 tag 映射导致点击无响应。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuSignature {
+    lang: Lang,
+    theme_mode: String,
+    close_to_menu_bar: bool,
+    connections: Vec<(String, String, String, Option<String>)>,
+    groups: Vec<(String, String, Vec<String>)>,
+    active_sessions: Vec<(String, String, String)>,
+    active_mounts: Vec<(String, String, String, bool, MountStatus, bool)>,
+    has_active_transfer: bool,
+    transfer_menu_label: Option<String>,
+    available_update: Option<String>,
+}
+
+impl MenuSignature {
+    fn from_snapshot(snap: &MenuBarSnapshot) -> Self {
+        Self {
+            lang: snap.lang,
+            theme_mode: snap.theme_mode.clone(),
+            close_to_menu_bar: snap.close_to_menu_bar,
+            connections: snap
+                .connections
+                .iter()
+                .map(|c| {
+                    (
+                        c.id.clone(),
+                        c.name.clone(),
+                        c.protocol_type.clone(),
+                        c.config.get("bucket").cloned(),
+                    )
+                })
+                .collect(),
+            groups: snap
+                .groups
+                .iter()
+                .map(|g| (g.id.clone(), g.name.clone(), g.connection_ids.clone()))
+                .collect(),
+            active_sessions: snap
+                .active_sessions
+                .iter()
+                .map(|s| {
+                    (
+                        s.session_id.clone(),
+                        s.file_name.clone(),
+                        s.editor_name.clone(),
+                    )
+                })
+                .collect(),
+            active_mounts: snap
+                .active_mounts
+                .iter()
+                .map(|m| {
+                    let has_pending =
+                        !m.read_only && (m.metrics.pending_uploads + m.metrics.active_uploads) > 0;
+                    (
+                        m.connection_id.clone(),
+                        m.connection_name.clone(),
+                        m.mount_point.display().to_string(),
+                        m.read_only,
+                        m.status,
+                        has_pending,
+                    )
+                })
+                .collect(),
+            has_active_transfer: snap.has_active_transfer,
+            transfer_menu_label: snap.transfer_menu_label.clone(),
+            available_update: snap.available_update.clone(),
+        }
+    }
+}
+
+struct LastMenuSignature(MenuSignature);
+
+impl Global for LastMenuSignature {}
 
 /// 持有 macOS / 跨平台系统托盘句柄的全局对象（防止 Drop 导致图标消失）
 pub struct MpfmTrayHandle(pub Tray);
@@ -149,22 +230,7 @@ pub fn install_app_menus(cx: &mut App) {
         .map(|m| {
             let mode = if m.read_only { "RO" } else { "RW" };
             let title = format!("● {} [{}]", m.connection_name, mode);
-            MenuItem::submenu(Menu::new(title).items([
-                MenuItem::action(m.mount_point.display().to_string(), NoAction).disabled(true),
-                MenuItem::separator(),
-                MenuItem::action(
-                    s.pick("在 Finder / 文件管理器中打开", "Reveal in File Manager"),
-                    RevealMountAction {
-                        connection_id: m.connection_id.clone(),
-                    },
-                ),
-                MenuItem::action(
-                    s.pick("安全弹出", "Safe Eject"),
-                    UnmountConnectionAction {
-                        connection_id: m.connection_id.clone(),
-                    },
-                ),
-            ]))
+            MenuItem::submenu(Menu::new(title).items(build_mount_submenu_items(m, s)))
         })
         .collect();
     if mount_menu_items.is_empty() {
@@ -278,53 +344,65 @@ pub fn init_system_tray(cx: &mut App) {
 }
 
 /// 刷新原生应用菜单栏 + macOS 状态栏图标标题与菜单内容
+///
+/// 关键保障：仅当菜单结构/文案真正变化时才重建 `NSMenu`（`install_app_menus` & `tray.refresh_menu`），
+/// 避免后台 1-2s 吞吐轮询或进度百分比刷新清空正在展开的托盘菜单 `tag` 映射，导致点击按钮无响应。
 pub fn sync_menus_and_tray(cx: &mut App) {
-    install_app_menus(cx);
+    let snap = cx
+        .try_global::<MenuBarSnapshot>()
+        .cloned()
+        .unwrap_or_default();
+    let new_sig = MenuSignature::from_snapshot(&snap);
+    let menu_changed = cx
+        .try_global::<LastMenuSignature>()
+        .map(|last| last.0 != new_sig)
+        .unwrap_or(true);
 
-    let (title, tooltip) = if let Some(snap) = cx.try_global::<MenuBarSnapshot>() {
-        if snap.has_active_transfer {
-            let title = snap
-                .transfer_percent
-                .map(|p| format!("{}%", p))
-                .or_else(|| Some("↑↓".to_string()));
-            let tip = snap
-                .transfer_summary
-                .clone()
-                .unwrap_or_else(|| "MPFM - Transferring...".to_string());
-            (title, tip)
-        } else if snap
-            .active_mounts
-            .iter()
-            .any(|m| matches!(m.status, MountStatus::Syncing))
-        {
-            let mut uploaded_sum = 0u64;
-            let mut total_sum = 0u64;
-            for m in &snap.active_mounts {
-                for item in &m.metrics.active_upload_items {
-                    uploaded_sum = uploaded_sum.saturating_add(item.uploaded_bytes);
-                    total_sum = total_sum.saturating_add(item.total_bytes);
-                }
+    if menu_changed {
+        cx.set_global(LastMenuSignature(new_sig));
+        install_app_menus(cx);
+    }
+
+    let (title, tooltip) = if snap.has_active_transfer {
+        let title = snap
+            .transfer_percent
+            .map(|p| format!("{}%", p))
+            .or_else(|| Some("↑↓".to_string()));
+        let tip = snap
+            .transfer_summary
+            .clone()
+            .unwrap_or_else(|| "MPFM - Transferring...".to_string());
+        (title, tip)
+    } else if snap
+        .active_mounts
+        .iter()
+        .any(|m| matches!(m.status, MountStatus::Syncing))
+    {
+        let mut uploaded_sum = 0u64;
+        let mut total_sum = 0u64;
+        for m in &snap.active_mounts {
+            for item in &m.metrics.active_upload_items {
+                uploaded_sum = uploaded_sum.saturating_add(item.uploaded_bytes);
+                total_sum = total_sum.saturating_add(item.total_bytes);
             }
-            if total_sum > 0 {
-                let pct = ((uploaded_sum as f64 / total_sum as f64) * 100.0).round() as u8;
-                (
-                    Some(format!("↑{}%", pct.min(100))),
-                    format!("MPFM - Syncing mounted volumes ({}%)...", pct.min(100)),
-                )
-            } else {
-                (
-                    Some("↑".to_string()),
-                    "MPFM - Syncing mounted volumes...".to_string(),
-                )
-            }
-        } else if !snap.active_mounts.is_empty() {
+        }
+        if total_sum > 0 {
+            let pct = ((uploaded_sum as f64 / total_sum as f64) * 100.0).round() as u8;
             (
-                None,
-                format!("MPFM - {} mounted volume(s)", snap.active_mounts.len()),
+                Some(format!("↑{}%", pct.min(100))),
+                format!("MPFM - Syncing mounted volumes ({}%)...", pct.min(100)),
             )
         } else {
-            (None, "MPFM - Multi-Protocol File Manager".to_string())
+            (
+                Some("↑".to_string()),
+                "MPFM - Syncing mounted volumes...".to_string(),
+            )
         }
+    } else if !snap.active_mounts.is_empty() {
+        (
+            None,
+            format!("MPFM - {} mounted volume(s)", snap.active_mounts.len()),
+        )
     } else {
         (None, "MPFM - Multi-Protocol File Manager".to_string())
     };
@@ -332,8 +410,57 @@ pub fn sync_menus_and_tray(cx: &mut App) {
     if let Some(tray) = cx.try_global::<MpfmTrayHandle>().map(|h| h.0.clone()) {
         let _ = tray.set_title(title, cx);
         let _ = tray.set_tooltip(Some(tooltip), cx);
-        let _ = tray.refresh_menu(cx);
+        if menu_changed {
+            let _ = tray.refresh_menu(cx);
+        }
     }
+}
+
+fn build_mount_submenu_items(m: &ActiveMountInfo, s: Strings) -> Vec<MenuItem> {
+    let mut sub = vec![
+        MenuItem::action(m.mount_point.display().to_string(), NoAction).disabled(true),
+        MenuItem::separator(),
+        MenuItem::action(
+            s.pick("在 Finder / 文件管理器中打开", "Reveal in File Manager"),
+            RevealMountAction {
+                connection_id: m.connection_id.clone(),
+            },
+        ),
+        MenuItem::action(
+            s.pick("复制本地挂载路径", "Copy Mount Path"),
+            CopyMountPathAction {
+                connection_id: m.connection_id.clone(),
+            },
+        ),
+        MenuItem::action(
+            s.pick("刷新目录缓存", "Refresh Directory Cache"),
+            RefreshMountCacheAction {
+                connection_id: m.connection_id.clone(),
+            },
+        ),
+    ];
+    if !m.read_only && (m.metrics.pending_uploads + m.metrics.active_uploads) > 0 {
+        sub.push(MenuItem::action(
+            s.pick("立即同步写回队列", "Flush Write-Back Queue"),
+            FlushMountAction {
+                connection_id: m.connection_id.clone(),
+            },
+        ));
+    }
+    sub.push(MenuItem::separator());
+    sub.push(MenuItem::action(
+        s.pick("挂载选项...", "Mount Options..."),
+        OpenMountOptionsAction {
+            connection_id: m.connection_id.clone(),
+        },
+    ));
+    sub.push(MenuItem::action(
+        s.pick("安全弹出", "Safe Eject"),
+        UnmountConnectionAction {
+            connection_id: m.connection_id.clone(),
+        },
+    ));
+    sub
 }
 
 fn build_tray_menu(cx: &mut App) -> Vec<MenuItem> {
@@ -347,8 +474,9 @@ fn build_tray_menu(cx: &mut App) -> Vec<MenuItem> {
     // 1. 状态栏顶部：实时传输状态（借鉴 Mountain Duck）
     if snap.has_active_transfer {
         let label = snap
-            .transfer_summary
+            .transfer_menu_label
             .clone()
+            .or_else(|| snap.transfer_summary.clone())
             .unwrap_or_else(|| s.pick("正在传输...", "Transferring...").to_string());
         items.push(MenuItem::action(label, NoAction).disabled(true));
         items.push(MenuItem::action(
@@ -404,28 +532,9 @@ fn build_tray_menu(cx: &mut App) -> Vec<MenuItem> {
                 _ => "",
             };
             let label = format!("● {} [{}]{}", m.connection_name, mode, sync_suffix);
-            items.push(MenuItem::submenu(Menu::new(label).items([
-                MenuItem::action(m.mount_point.display().to_string(), NoAction).disabled(true),
-                MenuItem::separator(),
-                MenuItem::action(
-                    s.pick("在 Finder / 文件管理器中打开", "Reveal in File Manager"),
-                    RevealMountAction {
-                        connection_id: m.connection_id.clone(),
-                    },
-                ),
-                MenuItem::action(
-                    s.pick("挂载选项...", "Mount Options..."),
-                    OpenMountOptionsAction {
-                        connection_id: m.connection_id.clone(),
-                    },
-                ),
-                MenuItem::action(
-                    s.pick("安全弹出", "Safe Eject"),
-                    UnmountConnectionAction {
-                        connection_id: m.connection_id.clone(),
-                    },
-                ),
-            ])));
+            items.push(MenuItem::submenu(
+                Menu::new(label).items(build_mount_submenu_items(m, s)),
+            ));
         }
         if snap.active_mounts.len() > 1 {
             items.push(MenuItem::action(
@@ -675,4 +784,74 @@ fn build_tray_icon() -> gpui_tray::Result<TrayIcon> {
     #[cfg(target_os = "macos")]
     let builder = builder.scale_factor(2.0).template(true);
     builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::mount_config::MountBackendKind;
+    use crate::mount::types::{ActiveMountUpload, MountMetricsSnapshot};
+    use std::path::PathBuf;
+
+    fn sample_mount(bytes_read: u64, status: MountStatus, read_only: bool) -> ActiveMountInfo {
+        ActiveMountInfo {
+            mount_id: "mount-1".to_string(),
+            connection_id: "conn-s3".to_string(),
+            connection_name: "DSP_S3".to_string(),
+            protocol_type: "s3".to_string(),
+            mount_point: PathBuf::from("/Users/test/MPFM/DSP_S3"),
+            sub_prefix: "/".to_string(),
+            read_only,
+            backend: MountBackendKind::NfsLoopback,
+            status,
+            mounted_at: "2026-12-07T00:00:00Z".to_string(),
+            metrics: MountMetricsSnapshot {
+                bytes_read,
+                bytes_written: bytes_read / 2,
+                cache_hits: bytes_read / 4096,
+                cache_misses: 3,
+                disk_cache_bytes: 0,
+                pending_uploads: 0,
+                active_uploads: 0,
+                failed_uploads: 0,
+                active_upload_items: vec![ActiveMountUpload {
+                    vfs_path: "/big.bin".to_string(),
+                    uploaded_bytes: bytes_read,
+                    total_bytes: 100_000_000,
+                    bytes_per_sec: 12_000_000,
+                }],
+                conflicts: Vec::new(),
+            },
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn menu_signature_ignores_volatile_metrics_and_progress_ticks() {
+        let mut snap1 = MenuBarSnapshot {
+            active_mounts: vec![sample_mount(1024, MountStatus::Mounted, true)],
+            has_active_transfer: true,
+            transfer_summary: Some("Upload · big.zip (25%)".to_string()),
+            transfer_menu_label: Some("Upload · big.zip".to_string()),
+            transfer_percent: Some(25),
+            ..Default::default()
+        };
+        let mut snap2 = snap1.clone();
+        snap2.active_mounts = vec![sample_mount(999_999, MountStatus::Mounted, true)];
+        snap2.transfer_summary = Some("Upload · big.zip (80%)".to_string());
+        snap2.transfer_percent = Some(80);
+
+        // Volatile throughput/progress ticks MUST NOT change MenuSignature (which would wipe open NSMenu mappings)
+        assert_eq!(
+            MenuSignature::from_snapshot(&snap1),
+            MenuSignature::from_snapshot(&snap2)
+        );
+
+        // Structural changes (RO -> RW, status change, mount removed) MUST change MenuSignature
+        snap1.active_mounts[0].read_only = false;
+        assert_ne!(
+            MenuSignature::from_snapshot(&snap1),
+            MenuSignature::from_snapshot(&snap2)
+        );
+    }
 }

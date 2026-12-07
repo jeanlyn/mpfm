@@ -510,28 +510,36 @@ impl MpfmApp {
     pub fn sync_menu_bar_snapshot(&self, cx: &mut App) {
         let active_transfers: Vec<&TransferState> =
             self.transfers.iter().filter(|t| t.is_active()).collect();
-        let (has_active_transfer, transfer_summary, transfer_percent) = if active_transfers
-            .is_empty()
-        {
-            (false, None, None)
-        } else if active_transfers.len() == 1 {
-            let t = active_transfers[0];
-            let pct = t.percent().round() as u8;
-            let summary = format!("{} · {} ({}%)", t.title, t.file_name, pct);
-            (true, Some(summary), Some(pct))
-        } else {
-            let avg_pct = (active_transfers
-                .iter()
-                .map(|t| t.percent() as f64)
-                .sum::<f64>()
-                / active_transfers.len() as f64)
-                .round() as u8;
-            let summary = match self.lang {
-                Lang::Zh => format!("{} 个传输任务进行中 ({}%)", active_transfers.len(), avg_pct),
-                Lang::En => format!("{} active transfers ({}%)", active_transfers.len(), avg_pct),
+        let (has_active_transfer, transfer_summary, transfer_menu_label, transfer_percent) =
+            if active_transfers.is_empty() {
+                (false, None, None, None)
+            } else if active_transfers.len() == 1 {
+                let t = active_transfers[0];
+                let pct = t.percent().round() as u8;
+                let summary = format!("{} · {} ({}%)", t.title, t.file_name, pct);
+                let stable_label = format!("{} · {}", t.title, t.file_name);
+                (true, Some(summary), Some(stable_label), Some(pct))
+            } else {
+                let avg_pct = (active_transfers
+                    .iter()
+                    .map(|t| t.percent() as f64)
+                    .sum::<f64>()
+                    / active_transfers.len() as f64)
+                    .round() as u8;
+                let summary = match self.lang {
+                    Lang::Zh => {
+                        format!("{} 个传输任务进行中 ({}%)", active_transfers.len(), avg_pct)
+                    }
+                    Lang::En => {
+                        format!("{} active transfers ({}%)", active_transfers.len(), avg_pct)
+                    }
+                };
+                let stable_label = match self.lang {
+                    Lang::Zh => format!("{} 个传输任务进行中...", active_transfers.len()),
+                    Lang::En => format!("{} active transfers...", active_transfers.len()),
+                };
+                (true, Some(summary), Some(stable_label), Some(avg_pct))
             };
-            (true, Some(summary), Some(avg_pct))
-        };
 
         cx.set_global(MenuBarSnapshot {
             lang: self.lang,
@@ -542,6 +550,7 @@ impl MpfmApp {
             active_sessions: self.all_active_sessions.clone(),
             active_mounts: self.active_mounts.clone(),
             transfer_summary,
+            transfer_menu_label,
             transfer_percent,
             has_active_transfer,
             available_update: self.available_update_version().map(str::to_string),

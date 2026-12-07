@@ -97,3 +97,21 @@ pub struct RevealMountAction {
 pub struct OpenMountOptionsAction {
     pub connection_id: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct CopyMountPathAction {
+    pub connection_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct RefreshMountCacheAction {
+    pub connection_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, gpui_kit::Action)]
+#[action(namespace = mpfm, no_json)]
+pub struct FlushMountAction {
+    pub connection_id: String,
+}
