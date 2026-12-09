@@ -479,9 +479,17 @@ pub enum ConflictAction {
     Overwrite,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchConflictSource {
+    LocalUpload,
+    CrossConnectionCopy { source_connection_id: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchUploadPlanItem {
     pub local_path: PathBuf,
+    pub source_remote_path: String,
+    pub source_is_dir: bool,
     pub file_name: String,
     pub remote_path: String,
     pub conflict_exists: bool,
@@ -490,8 +498,21 @@ pub struct BatchUploadPlanItem {
     pub action: ConflictAction,
 }
 
+impl BatchUploadPlanItem {
+    pub fn has_conflict(&self) -> bool {
+        self.conflict_exists || self.duplicate_in_batch
+    }
+
+    /// 批量队列重名，或源与目标类型不匹配（文件覆盖目录 / 目录覆盖文件）时强制跳过
+    pub fn is_locked_skip(&self) -> bool {
+        self.duplicate_in_batch
+            || (self.conflict_exists && self.conflict_is_dir != self.source_is_dir)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchConflictModalState {
+    pub source: BatchConflictSource,
     pub connection_id: String,
     pub target_dir: String,
     pub items: Vec<BatchUploadPlanItem>,
@@ -510,13 +531,19 @@ pub struct DragConnectionPayload {
     pub connection_name: String,
 }
 
-/// 内部拖拽载荷：跨连接拖动远程文件/目录
-#[derive(Debug, Clone)]
-pub struct DragRemoteFilePayload {
-    pub source_connection_id: String,
+/// 跨连接拖拽中的单个远程条目
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragRemoteFileItem {
     pub source_path: String,
     pub file_name: String,
     pub is_dir: bool,
+}
+
+/// 内部拖拽载荷：跨连接拖动一个或多个远程文件/目录
+#[derive(Debug, Clone)]
+pub struct DragRemoteFilePayload {
+    pub source_connection_id: String,
+    pub items: Arc<Vec<DragRemoteFileItem>>,
 }
 
 /// 侧边栏 S3 桶列表缓存状态
@@ -665,6 +692,83 @@ pub fn is_self_referential_dir_entry(entry: &FileInfo, current_path: &str) -> bo
     !norm_cur.is_empty() && norm_entry == norm_cur
 }
 
+/// 收集标签页中当前已选中的可复制条目（保留当前页显示顺序，并兼容跨页选中）
+pub fn collect_selected_drag_items(tab: &FileTabState) -> Vec<DragRemoteFileItem> {
+    if tab.selected_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut items = Vec::with_capacity(tab.selected_paths.len());
+    let mut seen = HashSet::with_capacity(tab.selected_paths.len());
+
+    for f in &tab.files {
+        if !tab.selected_paths.contains(&f.path)
+            || is_self_referential_dir_entry(f, &tab.current_path)
+        {
+            continue;
+        }
+        if seen.insert(f.path.clone()) {
+            items.push(DragRemoteFileItem {
+                source_path: f.path.clone(),
+                file_name: f.name.clone(),
+                is_dir: f.is_dir,
+            });
+        }
+    }
+
+    // 兼容分页场景下用户在其他页勾选的条目
+    if seen.len() < tab.selected_paths.len() {
+        let norm_cur = tab.current_path.trim_matches('/');
+        let mut extra_paths: Vec<&String> = tab
+            .selected_paths
+            .iter()
+            .filter(|p| !seen.contains(*p))
+            .collect();
+        extra_paths.sort();
+
+        for path in extra_paths {
+            let trimmed = path.trim_matches('/');
+            if trimmed.is_empty() || (!norm_cur.is_empty() && trimmed == norm_cur) {
+                continue;
+            }
+            let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+            if file_name.is_empty() {
+                continue;
+            }
+            items.push(DragRemoteFileItem {
+                source_path: path.clone(),
+                file_name,
+                is_dir: path.ends_with('/'),
+            });
+        }
+    }
+
+    items
+}
+
+/// 根据当前行和选中状态决定本次跨连接拖拽/复制的条目集合：
+/// - 拖动的行本身处于选中集合时，携带全部已选条目；
+/// - 拖动的行未被选中时，仅携带该行本身。
+pub fn build_drag_remote_file_items(
+    tab: &FileTabState,
+    dragged_file: &FileInfo,
+) -> Vec<DragRemoteFileItem> {
+    if is_self_referential_dir_entry(dragged_file, &tab.current_path) {
+        return Vec::new();
+    }
+    if tab.selected_paths.contains(&dragged_file.path) {
+        let selected = collect_selected_drag_items(tab);
+        if !selected.is_empty() {
+            return selected;
+        }
+    }
+    vec![DragRemoteFileItem {
+        source_path: dragged_file.path.clone(),
+        file_name: dragged_file.name.clone(),
+        is_dir: dragged_file.is_dir,
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,5 +838,115 @@ mod tests {
         assert_eq!(format_eta(45), "45s");
         assert_eq!(format_eta(125), "02:05");
         assert_eq!(format_eta(3661), "1:01:01");
+    }
+
+    fn make_file(name: &str, path: &str, is_dir: bool) -> FileInfo {
+        FileInfo {
+            name: name.to_string(),
+            path: path.to_string(),
+            is_dir,
+            size: if is_dir { None } else { Some(16) },
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn drag_remote_file_items_includes_all_selected_or_only_unselected_row() {
+        let mut tab = FileTabState::new("src-conn".to_string());
+        tab.current_path = "/work/".to_string();
+        let self_dir = make_file("work/", "/work/", true);
+        let f1 = make_file("a.txt", "/work/a.txt", false);
+        let f2 = make_file("b.txt", "/work/b.txt", false);
+        let d1 = make_file("sub/", "/work/sub/", true);
+        let f3 = make_file("c.txt", "/work/c.txt", false);
+        tab.files = vec![
+            self_dir.clone(),
+            f1.clone(),
+            f2.clone(),
+            d1.clone(),
+            f3.clone(),
+        ];
+
+        // 未勾选任何文件时，拖动某行仅包含该行
+        let items = build_drag_remote_file_items(&tab, &f1);
+        assert_eq!(
+            items,
+            vec![DragRemoteFileItem {
+                source_path: "/work/a.txt".to_string(),
+                file_name: "a.txt".to_string(),
+                is_dir: false,
+            }]
+        );
+
+        // 勾选多个文件（含自引用目录和跨页条目）
+        tab.selected_paths.insert(self_dir.path.clone());
+        tab.selected_paths.insert(f1.path.clone());
+        tab.selected_paths.insert(d1.path.clone());
+        tab.selected_paths.insert("/work/page2/z.log".to_string());
+        tab.selected_paths.insert("/work/page2/nested/".to_string());
+
+        // 拖动已选中的行：返回全部已选条目（保持当前页顺序 + 跨页排序，剔除自引用目录）
+        let multi = build_drag_remote_file_items(&tab, &d1);
+        assert_eq!(
+            multi,
+            vec![
+                DragRemoteFileItem {
+                    source_path: "/work/a.txt".to_string(),
+                    file_name: "a.txt".to_string(),
+                    is_dir: false,
+                },
+                DragRemoteFileItem {
+                    source_path: "/work/sub/".to_string(),
+                    file_name: "sub/".to_string(),
+                    is_dir: true,
+                },
+                DragRemoteFileItem {
+                    source_path: "/work/page2/nested/".to_string(),
+                    file_name: "nested".to_string(),
+                    is_dir: true,
+                },
+                DragRemoteFileItem {
+                    source_path: "/work/page2/z.log".to_string(),
+                    file_name: "z.log".to_string(),
+                    is_dir: false,
+                },
+            ]
+        );
+
+        // 拖动未选中的行：仅拖动该行本身
+        let single_unselected = build_drag_remote_file_items(&tab, &f3);
+        assert_eq!(
+            single_unselected,
+            vec![DragRemoteFileItem {
+                source_path: "/work/c.txt".to_string(),
+                file_name: "c.txt".to_string(),
+                is_dir: false,
+            }]
+        );
+
+        // 拖动自引用目录行：返回空
+        assert!(build_drag_remote_file_items(&tab, &self_dir).is_empty());
+    }
+
+    #[test]
+    fn batch_plan_item_locked_skip_handles_file_and_dir_conflicts() {
+        let mk = |source_is_dir, conflict_exists, conflict_is_dir, duplicate| BatchUploadPlanItem {
+            local_path: PathBuf::new(),
+            source_remote_path: "/src".to_string(),
+            source_is_dir,
+            file_name: "item".to_string(),
+            remote_path: "/dst/item".to_string(),
+            conflict_exists,
+            conflict_is_dir,
+            duplicate_in_batch: duplicate,
+            action: ConflictAction::Skip,
+        };
+
+        assert!(!mk(false, true, false, false).is_locked_skip()); // file -> file
+        assert!(mk(false, true, true, false).is_locked_skip()); // file -> dir
+        assert!(mk(true, true, false, false).is_locked_skip()); // dir -> file
+        assert!(!mk(true, true, true, false).is_locked_skip()); // dir -> dir
+        assert!(mk(false, false, false, true).is_locked_skip()); // duplicate in batch
+        assert!(!mk(false, false, false, false).is_locked_skip()); // no conflict
     }
 }

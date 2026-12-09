@@ -27,11 +27,25 @@ use super::{lucide, spawn_tokio, tokio_runtime};
 struct RemoteFileDragPreview {
     name: String,
     is_dir: bool,
+    count: usize,
+    lang: Lang,
 }
 
 impl Render for RemoteFileDragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let multi = self.count > 1;
+        let icon_name = if multi {
+            "copy"
+        } else if self.is_dir {
+            "folder"
+        } else {
+            "file"
+        };
+        let badge_text = match self.lang {
+            Lang::Zh => format!("{} 项", self.count),
+            Lang::En => format!("{} items", self.count),
+        };
         div()
             .px_2()
             .py_1()
@@ -45,8 +59,26 @@ impl Render for RemoteFileDragPreview {
             .gap_1()
             .text_xs()
             .text_color(theme.foreground)
-            .child(lucide(if self.is_dir { "folder" } else { "file" }).xsmall())
-            .child(self.name.clone())
+            .child(lucide(icon_name).xsmall().text_color(if multi {
+                theme.primary
+            } else {
+                theme.foreground
+            }))
+            .child(div().max_w(px(200.0)).truncate().child(self.name.clone()))
+            .when(multi, |el| {
+                el.child(
+                    div()
+                        .ml_1()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(badge_text),
+                )
+            })
     }
 }
 
@@ -1117,6 +1149,7 @@ impl MpfmApp {
         let editors = self.configured_editors.clone();
         let entity = cx.entity().clone();
         let lang = self.lang;
+        let selected_drag_items = Arc::new(collect_selected_drag_items(tab));
 
         div()
             .id("fm-file-list-scroll")
@@ -1135,12 +1168,24 @@ impl MpfmApp {
                 let is_dir = file.is_dir;
                 let file_size = file.size;
 
+                let drag_items = if is_self_dir {
+                    Arc::new(Vec::new())
+                } else if checked && !selected_drag_items.is_empty() {
+                    Arc::clone(&selected_drag_items)
+                } else {
+                    Arc::new(vec![DragRemoteFileItem {
+                        source_path: file_path.clone(),
+                        file_name: file_name.clone(),
+                        is_dir,
+                    }])
+                };
+
                 let drag_payload = DragRemoteFilePayload {
                     source_connection_id: conn_id.clone(),
-                    source_path: file_path.clone(),
-                    file_name: file_name.clone(),
-                    is_dir,
+                    items: drag_items,
                 };
+                let ctx_copy_payload = drag_payload.clone();
+                let preview_name = file_name.clone();
 
                 let row_bg = if checked {
                     theme.primary.opacity(0.08)
@@ -1176,10 +1221,14 @@ impl MpfmApp {
                     .flex()
                     .items_center()
                     .hover(|st| st.bg(theme.list_hover.opacity(0.75)))
-                    .on_drag(drag_payload, |payload, _, _, cx| {
-                        cx.new(|_| RemoteFileDragPreview {
-                            name: payload.file_name.clone(),
-                            is_dir: payload.is_dir,
+                    .when(!is_self_dir, |el| {
+                        el.on_drag(drag_payload, move |payload, _, _, cx| {
+                            cx.new(|_| RemoteFileDragPreview {
+                                name: preview_name.clone(),
+                                is_dir,
+                                count: payload.items.len(),
+                                lang,
+                            })
                         })
                     })
                     .on_click(cx.listener({
@@ -1412,41 +1461,44 @@ impl MpfmApp {
                         if !others_ctx.is_empty() && !is_self_dir {
                             let targets = others_ctx.clone();
                             let ent_t = ent_ctx.clone();
-                            let src_cid = cid_ctx.clone();
-                            let src_fp = fp_ctx.clone();
-                            let src_fn = fn_ctx.clone();
-                            menu = menu.submenu(
-                                st.copy_to_connection(),
-                                window,
-                                cx,
-                                move |mut sub, _, _| {
-                                    for (target_id, target_name) in &targets {
-                                        let ent = ent_t.clone();
-                                        let tid = target_id.clone();
-                                        let payload = DragRemoteFilePayload {
-                                            source_connection_id: src_cid.clone(),
-                                            source_path: src_fp.clone(),
-                                            file_name: src_fn.clone(),
-                                            is_dir,
-                                        };
-                                        sub = sub.item(
-                                            PopupMenuItem::new(target_name.clone()).on_click(
-                                                move |_, window, cx| {
-                                                    ent.update(cx, |app, cx| {
-                                                        app.handle_cross_connection_drop(
-                                                            payload.clone(),
-                                                            tid.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                },
-                                            ),
-                                        );
-                                    }
-                                    sub
-                                },
-                            );
+                            let copy_payload = ctx_copy_payload.clone();
+                            let copy_label = if copy_payload.items.len() > 1 {
+                                match lang {
+                                    Lang::Zh => format!(
+                                        "{} ({} 项)",
+                                        st.copy_to_connection(),
+                                        copy_payload.items.len()
+                                    ),
+                                    Lang::En => format!(
+                                        "{} ({} items)",
+                                        st.copy_to_connection(),
+                                        copy_payload.items.len()
+                                    ),
+                                }
+                            } else {
+                                st.copy_to_connection().to_string()
+                            };
+                            menu = menu.submenu(copy_label, window, cx, move |mut sub, _, _| {
+                                for (target_id, target_name) in &targets {
+                                    let ent = ent_t.clone();
+                                    let tid = target_id.clone();
+                                    let payload = copy_payload.clone();
+                                    sub =
+                                        sub.item(PopupMenuItem::new(target_name.clone()).on_click(
+                                            move |_, window, cx| {
+                                                ent.update(cx, |app, cx| {
+                                                    app.handle_cross_connection_drop(
+                                                        payload.clone(),
+                                                        tid.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ));
+                                }
+                                sub
+                            });
                         }
                         if !is_self_dir {
                             let ent_d = ent_ctx.clone();
@@ -2898,6 +2950,8 @@ impl MpfmApp {
                     };
                     items.push(BatchUploadPlanItem {
                         local_path: p,
+                        source_remote_path: String::new(),
+                        source_is_dir: false,
                         file_name: fname,
                         remote_path: rp,
                         conflict_exists: exists,
@@ -2913,10 +2967,9 @@ impl MpfmApp {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(items) = rx.recv().await {
                 let _ = this.update_in(cx, |app, window, cx| {
-                    let has_conflicts = items
-                        .iter()
-                        .any(|i| i.conflict_exists || i.duplicate_in_batch);
+                    let has_conflicts = items.iter().any(|i| i.has_conflict());
                     let plan = BatchConflictModalState {
+                        source: BatchConflictSource::LocalUpload,
                         connection_id,
                         target_dir,
                         items,
@@ -2944,8 +2997,7 @@ impl MpfmApp {
             .items
             .into_iter()
             .filter(|i| {
-                !(i.conflict_exists || i.duplicate_in_batch)
-                    || i.action == ConflictAction::Overwrite
+                !i.has_conflict() || (!i.is_locked_skip() && i.action == ConflictAction::Overwrite)
             })
             .collect();
         let skipped = total_all.saturating_sub(to_upload.len());
@@ -3575,7 +3627,7 @@ impl MpfmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if payload.source_connection_id == target_connection_id {
+        if payload.source_connection_id == target_connection_id || payload.items.is_empty() {
             return;
         }
         let target_base = self
@@ -3586,107 +3638,271 @@ impl MpfmApp {
             .or_else(|| self.last_paths.get(&target_connection_id).cloned())
             .unwrap_or_else(|| "/".to_string());
 
-        let target_check_path = join_remote_path(&target_base, &payload.file_name);
-        let rx_check = spawn_tokio({
+        let source_connection_id = payload.source_connection_id;
+        let items: Vec<DragRemoteFileItem> = (*payload.items).clone();
+
+        if items.len() == 1 {
+            let item = items.into_iter().next().unwrap();
+            let clean_name = item.file_name.trim_end_matches('/').to_string();
+            let target_check_path = join_remote_path(&target_base, &clean_name);
+            let rx_check = spawn_tokio({
+                let tid = target_connection_id.clone();
+                let tp = target_check_path.clone();
+                async move { file::check_file_exists(tid, tp).await }
+            });
+
+            cx.spawn_in(window, async move |this, cx| {
+                let exists_info = rx_check.recv().await.ok().and_then(|r| r.data);
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if let Some(info) = exists_info {
+                        if info.exists && info.is_dir && !item.is_dir {
+                            Self::notify_error(
+                                Strings(app.lang).pick(
+                                    "目标连接已存在同名文件夹，无法覆盖",
+                                    "Target folder with same name exists",
+                                ),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        if info.exists && !info.is_dir && item.is_dir {
+                            Self::notify_error(
+                                Strings(app.lang).pick(
+                                    "目标连接已存在同名文件，无法用文件夹覆盖",
+                                    "Target file with same name exists; cannot overwrite with folder",
+                                ),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        if info.exists {
+                            let lang = app.lang;
+                            let entity = cx.entity().clone();
+                            let fname = clean_name.clone();
+                            window.open_alert_dialog(cx, move |alert, _, _| {
+                                let st = Strings(lang);
+                                let ent = entity.clone();
+                                let src_cid = source_connection_id.clone();
+                                let it = item.clone();
+                                let tid = target_connection_id.clone();
+                                let tb = target_base.clone();
+                                alert
+                                    .confirm()
+                                    .title(st.pick(
+                                        "跨连接复制冲突",
+                                        "Cross-Connection Copy Conflict",
+                                    ))
+                                    .description(match lang {
+                                        Lang::Zh => {
+                                            format!("目标位置已存在 \"{}\"，是否覆盖？", fname)
+                                        }
+                                        Lang::En => format!(
+                                            "\"{}\" already exists at destination. Overwrite?",
+                                            fname
+                                        ),
+                                    })
+                                    .ok_text(st.pick("覆盖复制", "Overwrite"))
+                                    .ok_variant(ButtonVariant::Danger)
+                                    .cancel_text(st.cancel())
+                                    .on_ok(move |_, window, cx| {
+                                        ent.update(cx, |app, cx| {
+                                            app.execute_cross_connection_copy(
+                                                src_cid.clone(),
+                                                vec![it.clone()],
+                                                tid.clone(),
+                                                tb.clone(),
+                                                true,
+                                                0,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        true
+                                    })
+                            });
+                            return;
+                        }
+                    }
+                    app.execute_cross_connection_copy(
+                        source_connection_id,
+                        vec![item],
+                        target_connection_id,
+                        target_base,
+                        false,
+                        0,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // 多项跨连接拖拽：复用单 Operator 批量检查冲突，无冲突直接复制，有冲突弹出批量冲突处理框
+        let rx_plan = spawn_tokio({
             let tid = target_connection_id.clone();
-            let tp = target_check_path.clone();
-            async move { file::check_file_exists(tid, tp).await }
+            let base = target_base.clone();
+            async move {
+                let mut seen_names = HashSet::new();
+                let mut prepared = Vec::with_capacity(items.len());
+                let mut check_paths = Vec::with_capacity(items.len());
+                for item in items {
+                    let clean_name = item.file_name.trim_end_matches('/').to_string();
+                    let duplicate = !seen_names.insert(clean_name.clone());
+                    let remote_path = join_remote_path(&base, &clean_name);
+                    check_paths.push(remote_path.clone());
+                    prepared.push((item, clean_name, remote_path, duplicate));
+                }
+
+                let exists_list = file::check_files_exist(tid, check_paths)
+                    .await
+                    .data
+                    .unwrap_or_default();
+
+                prepared
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (item, clean_name, remote_path, duplicate))| {
+                        let (exists, is_dir) = exists_list
+                            .get(idx)
+                            .map(|info| (info.exists, info.is_dir))
+                            .unwrap_or((false, false));
+                        let action = if exists || duplicate {
+                            ConflictAction::Skip
+                        } else {
+                            ConflictAction::Overwrite
+                        };
+                        BatchUploadPlanItem {
+                            local_path: PathBuf::new(),
+                            source_remote_path: item.source_path,
+                            source_is_dir: item.is_dir,
+                            file_name: clean_name,
+                            remote_path,
+                            conflict_exists: exists,
+                            conflict_is_dir: is_dir,
+                            duplicate_in_batch: duplicate,
+                            action,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let exists_info = rx_check.recv().await.ok().and_then(|r| r.data);
-            let _ = this.update_in(cx, |app, window, cx| {
-                if let Some(info) = exists_info {
-                    if info.exists && info.is_dir && !payload.is_dir {
-                        Self::notify_error(
-                            Strings(app.lang).pick(
-                                "目标连接已存在同名文件夹，无法覆盖",
-                                "Target folder with same name exists",
-                            ),
-                            window,
-                            cx,
-                        );
-                        return;
+            if let Ok(plan_items) = rx_plan.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let has_conflicts = plan_items.iter().any(|i| i.has_conflict());
+                    let plan = BatchConflictModalState {
+                        source: BatchConflictSource::CrossConnectionCopy {
+                            source_connection_id,
+                        },
+                        connection_id: target_connection_id,
+                        target_dir: target_base,
+                        items: plan_items,
+                    };
+                    if has_conflicts {
+                        app.batch_conflict = Some(plan);
+                        cx.notify();
+                    } else {
+                        app.execute_cross_connection_copy_plan(plan, window, cx);
                     }
-                    if info.exists {
-                        let lang = app.lang;
-                        let entity = cx.entity().clone();
-                        let fname = payload.file_name.clone();
-                        window.open_alert_dialog(cx, move |alert, _, _| {
-                            let st = Strings(lang);
-                            let ent = entity.clone();
-                            let p = payload.clone();
-                            let tid = target_connection_id.clone();
-                            let tb = target_base.clone();
-                            alert
-                                .confirm()
-                                .title(st.pick("跨连接复制冲突", "Cross-Connection Copy Conflict"))
-                                .description(match lang {
-                                    Lang::Zh => format!("目标位置已存在 \"{}\"，是否覆盖？", fname),
-                                    Lang::En => format!(
-                                        "\"{}\" already exists at destination. Overwrite?",
-                                        fname
-                                    ),
-                                })
-                                .ok_text(st.pick("覆盖复制", "Overwrite"))
-                                .ok_variant(ButtonVariant::Danger)
-                                .cancel_text(st.cancel())
-                                .on_ok(move |_, window, cx| {
-                                    ent.update(cx, |app, cx| {
-                                        app.execute_cross_connection_copy(
-                                            p.clone(),
-                                            tid.clone(),
-                                            tb.clone(),
-                                            true,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                    true
-                                })
-                        });
-                        return;
-                    }
-                }
-                app.execute_cross_connection_copy(
-                    payload,
-                    target_connection_id,
-                    target_base,
-                    false,
-                    window,
-                    cx,
-                );
-            });
+                });
+            }
         })
         .detach();
     }
 
-    fn execute_cross_connection_copy(
+    pub fn execute_cross_connection_copy_plan(
         &mut self,
-        payload: DragRemoteFilePayload,
-        target_connection_id: String,
-        target_base: String,
-        overwrite: bool,
+        plan: BatchConflictModalState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_or_open_connection(&target_connection_id, window, cx);
-        let task_id = self.enqueue_transfer(
-            TransferState::new(
-                TransferKind::Copy,
-                Strings(self.lang).copy_to_connection(),
-                payload.file_name.clone(),
-            ),
+        let BatchConflictSource::CrossConnectionCopy {
+            source_connection_id,
+        } = plan.source
+        else {
+            return;
+        };
+        let total_all = plan.items.len();
+        let to_copy: Vec<BatchUploadPlanItem> = plan
+            .items
+            .into_iter()
+            .filter(|i| {
+                !i.has_conflict() || (!i.is_locked_skip() && i.action == ConflictAction::Overwrite)
+            })
+            .collect();
+        let skipped = total_all.saturating_sub(to_copy.len());
+        if to_copy.is_empty() {
+            Self::notify_info(
+                Strings(self.lang).pick("已跳过全部冲突项", "All conflicting items skipped"),
+                window,
+                cx,
+            );
+            return;
+        }
+        let overwrite = to_copy
+            .iter()
+            .any(|i| i.conflict_exists && i.action == ConflictAction::Overwrite);
+        let items: Vec<DragRemoteFileItem> = to_copy
+            .into_iter()
+            .map(|i| DragRemoteFileItem {
+                source_path: i.source_remote_path,
+                file_name: i.file_name,
+                is_dir: i.source_is_dir,
+            })
+            .collect();
+
+        self.execute_cross_connection_copy(
+            source_connection_id,
+            items,
+            plan.connection_id,
+            plan.target_dir,
+            overwrite,
+            skipped,
+            window,
             cx,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_cross_connection_copy(
+        &mut self,
+        source_connection_id: String,
+        items: Vec<DragRemoteFileItem>,
+        target_connection_id: String,
+        target_base: String,
+        overwrite: bool,
+        skipped_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.select_or_open_connection(&target_connection_id, window, cx);
+        let mut transfer = TransferState::new(
+            TransferKind::Copy,
+            Strings(self.lang).copy_to_connection(),
+            items[0].file_name.trim_end_matches('/').to_string(),
+        );
+        if items.len() > 1 {
+            transfer.file_count = Some(items.len());
+            transfer.file_index = Some(0);
+        }
+        let task_id = self.enqueue_transfer(transfer, cx);
 
         let (tx, rx_prog) = async_channel::unbounded::<UploadProgressPayload>();
         let tid = target_connection_id.clone();
+        let source_paths: Vec<String> = items.into_iter().map(|i| i.source_path).collect();
         let rx_done = spawn_tokio(async move {
             file::copy_files_between_connections(
                 Some(tx),
-                payload.source_connection_id,
-                vec![payload.source_path],
+                source_connection_id,
+                source_paths,
                 tid,
                 target_base,
                 Some(overwrite),
@@ -3699,16 +3915,30 @@ impl MpfmApp {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(resp) = rx_done.recv().await {
                 let _ = this.update_in(cx, |app, window, cx| {
+                    let mut should_refresh_target = false;
                     if let Some(summary) = resp.data {
-                        let msg = match app.lang {
-                            Lang::Zh => format!(
-                                "跨连接复制完成：成功 {}，失败 {}（共 {}）",
-                                summary.copied, summary.failed, summary.total
-                            ),
-                            Lang::En => format!(
-                                "Cross-connection copy done: {} copied, {} failed ({} total)",
-                                summary.copied, summary.failed, summary.total
-                            ),
+                        let msg = if skipped_count > 0 {
+                            match app.lang {
+                                Lang::Zh => format!(
+                                    "跨连接复制完成：成功 {}，失败 {}，已跳过 {} 项冲突",
+                                    summary.copied, summary.failed, skipped_count
+                                ),
+                                Lang::En => format!(
+                                    "Cross-connection copy done: {} copied, {} failed, {} conflict(s) skipped",
+                                    summary.copied, summary.failed, skipped_count
+                                ),
+                            }
+                        } else {
+                            match app.lang {
+                                Lang::Zh => format!(
+                                    "跨连接复制完成：成功 {}，失败 {}（共 {}）",
+                                    summary.copied, summary.failed, summary.total
+                                ),
+                                Lang::En => format!(
+                                    "Cross-connection copy done: {} copied, {} failed ({} total)",
+                                    summary.copied, summary.failed, summary.total
+                                ),
+                            }
                         };
                         let err_opt = if summary.failed > 0 {
                             Some(msg.clone())
@@ -3721,6 +3951,30 @@ impl MpfmApp {
                         } else {
                             Self::notify_warning(msg, window, cx);
                         }
+                        should_refresh_target = true;
+                    } else if let Some(err) = resp.error {
+                        let is_cancel =
+                            err.contains("已取消") || err.to_lowercase().contains("cancel");
+                        app.finish_transfer(
+                            &task_id,
+                            if is_cancel { None } else { Some(err.clone()) },
+                            is_cancel,
+                            cx,
+                        );
+                        if is_cancel {
+                            Self::notify_info(
+                                Strings(app.lang).pick("复制已取消", "Copy cancelled"),
+                                window,
+                                cx,
+                            );
+                            should_refresh_target = true;
+                        } else {
+                            Self::notify_error(err, window, cx);
+                        }
+                    } else {
+                        app.finish_transfer(&task_id, None, false, cx);
+                    }
+                    if should_refresh_target {
                         if let Some(tab) = app
                             .tabs
                             .iter()
@@ -3735,11 +3989,6 @@ impl MpfmApp {
                                 cx,
                             );
                         }
-                    } else if let Some(err) = resp.error {
-                        app.finish_transfer(&task_id, Some(err.clone()), false, cx);
-                        Self::notify_error(err, window, cx);
-                    } else {
-                        app.finish_transfer(&task_id, None, false, cx);
                     }
                     cx.notify();
                 });

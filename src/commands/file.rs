@@ -1285,6 +1285,33 @@ pub async fn check_file_exists(connection_id: String, path: String) -> ApiRespon
     }
 }
 
+/// 批量检查同一连接下多个目标路径的存在性（复用单个 Operator 避免重复建立连接）
+pub async fn check_files_exist(
+    connection_id: String,
+    paths: Vec<String>,
+) -> ApiResponse<Vec<PathExistsInfo>> {
+    let operator = match create_operator_for_connection(&connection_id) {
+        Ok(op) => op,
+        Err(e) => return ApiResponse::error(e),
+    };
+    let file_manager = FileManager::new(operator);
+    let mut results = Vec::with_capacity(paths.len());
+    for path in paths {
+        let info = match file_manager.upload_target_exists(&path).await {
+            Ok((exists, is_dir)) => PathExistsInfo { exists, is_dir },
+            Err(e) => {
+                debug!("批量检查目标路径存在性失败 {} (按不存在处理): {}", path, e);
+                PathExistsInfo {
+                    exists: false,
+                    is_dir: false,
+                }
+            }
+        };
+        results.push(info);
+    }
+    ApiResponse::success(results)
+}
+
 pub async fn delete_file(connection_id: String, path: String) -> ApiResponse<bool> {
     match get_connection_config(&connection_id) {
         Ok((protocol_type, config)) => match create_protocol(&protocol_type, &config) {

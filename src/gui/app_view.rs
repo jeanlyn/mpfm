@@ -2051,12 +2051,26 @@ impl MpfmApp {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let s = Strings(self.lang);
+        let is_cross_copy = matches!(
+            conflict.source,
+            BatchConflictSource::CrossConnectionCopy { .. }
+        );
+        let modal_title = if is_cross_copy {
+            s.pick("跨连接复制冲突处理", "Cross-Connection Copy Conflicts")
+        } else {
+            s.pick("批量上传冲突处理", "Batch Upload Conflicts")
+        };
+        let confirm_label = if is_cross_copy {
+            s.pick("开始复制", "Start Copy")
+        } else {
+            s.pick("开始上传", "Start Upload")
+        };
 
         let conflict_rows: Vec<(usize, BatchUploadPlanItem)> = conflict
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.conflict_exists || item.duplicate_in_batch)
+            .filter(|(_, item)| item.has_conflict())
             .map(|(i, item)| (i, item.clone()))
             .collect();
 
@@ -2085,7 +2099,7 @@ impl MpfmApp {
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child(s.pick("批量上传冲突处理", "Batch Upload Conflicts")),
+                            .child(modal_title),
                     )
                     .child(
                         div()
@@ -2096,11 +2110,11 @@ impl MpfmApp {
                             .text_color(theme.muted_foreground)
                             .child(match self.lang {
                                 Lang::Zh => format!(
-                                    "检测到 {} 个冲突文件（同名目录将强制跳过），请选择处理方式：",
+                                    "检测到 {} 个冲突项（类型不匹配或重名项将强制跳过），请选择处理方式：",
                                     conflict_rows.len()
                                 ),
                                 Lang::En => format!(
-                                    "{} conflict(s) detected (directory conflicts are forced to Skip):",
+                                    "{} conflict(s) detected (type mismatches and duplicates are forced to Skip):",
                                     conflict_rows.len()
                                 ),
                             })
@@ -2115,9 +2129,7 @@ impl MpfmApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(c) = this.batch_conflict.as_mut() {
                                                     for item in &mut c.items {
-                                                        if item.conflict_exists
-                                                            || item.duplicate_in_batch
-                                                        {
+                                                        if item.has_conflict() {
                                                             item.action = ConflictAction::Skip;
                                                         }
                                                     }
@@ -2132,8 +2144,8 @@ impl MpfmApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(c) = this.batch_conflict.as_mut() {
                                                     for item in &mut c.items {
-                                                        if item.conflict_exists
-                                                            && !item.conflict_is_dir
+                                                        if item.has_conflict()
+                                                            && !item.is_locked_skip()
                                                         {
                                                             item.action = ConflictAction::Overwrite;
                                                         }
@@ -2154,14 +2166,27 @@ impl MpfmApp {
                             .border_color(theme.border)
                             .rounded_lg()
                             .children(conflict_rows.into_iter().map(|(idx, item)| {
-                                let reason = if item.conflict_is_dir {
-                                    s.pick("远端存在同名目录", "Remote directory exists")
-                                } else if item.duplicate_in_batch {
+                                let reason = if item.duplicate_in_batch {
                                     s.pick("批量队列中文件名重复", "Duplicate in batch")
+                                } else if item.conflict_is_dir && !item.source_is_dir {
+                                    s.pick(
+                                        "远端存在同名目录（不可用文件覆盖）",
+                                        "Remote directory exists (cannot overwrite with file)",
+                                    )
+                                } else if !item.conflict_is_dir && item.source_is_dir {
+                                    s.pick(
+                                        "远端存在同名文件（不可用目录覆盖）",
+                                        "Remote file exists (cannot overwrite with folder)",
+                                    )
+                                } else if item.conflict_is_dir && item.source_is_dir {
+                                    s.pick(
+                                        "远端已存在同名目录（覆盖将合并内容）",
+                                        "Remote directory exists (overwrite merges contents)",
+                                    )
                                 } else {
                                     s.pick("远端已存在同名文件", "Remote file exists")
                                 };
-                                let locked_skip = item.conflict_is_dir || item.duplicate_in_batch;
+                                let locked_skip = item.is_locked_skip();
                                 div()
                                     .flex()
                                     .flex_shrink_0()
@@ -2260,10 +2285,23 @@ impl MpfmApp {
                                 Button::new("batch-conflict-continue")
                                     .primary()
                                     .small()
-                                    .label(s.pick("开始上传", "Start Upload"))
+                                    .label(confirm_label)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(plan) = this.batch_conflict.take() {
-                                            this.execute_batch_upload_plan(plan, window, cx);
+                                            match plan.source {
+                                                BatchConflictSource::LocalUpload => {
+                                                    this.execute_batch_upload_plan(
+                                                        plan, window, cx,
+                                                    );
+                                                }
+                                                BatchConflictSource::CrossConnectionCopy {
+                                                    ..
+                                                } => {
+                                                    this.execute_cross_connection_copy_plan(
+                                                        plan, window, cx,
+                                                    );
+                                                }
+                                            }
                                         }
                                     })),
                             ),

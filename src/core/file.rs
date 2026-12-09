@@ -1944,6 +1944,21 @@ impl FileManager {
         for source_path in source_paths {
             let normalized = normalize_path(source_path);
             if !self.operator.exists(&normalized).await? {
+                // 兼容 S3 等对象存储中仅存在虚拟前缀、没有显式目录 marker 的目录
+                if source_path.ends_with('/') {
+                    if let Ok(files) = self.list_files_recursive(source_path).await {
+                        if !files.is_empty() {
+                            let dir_name = remote_basename(source_path)?;
+                            let target_dir_root = join_remote_path_for_copy(target_base, &dir_name);
+                            for file_path in files {
+                                let rel = relative_path_from_dir(source_path, &file_path)?;
+                                let dst = join_remote_path_for_copy(&target_dir_root, &rel);
+                                items.push((file_path, dst));
+                            }
+                            continue;
+                        }
+                    }
+                }
                 debug!("跳过不存在的路径: {}", source_path);
                 continue;
             }
@@ -2982,6 +2997,38 @@ mod tests {
         assert_eq!(
             dsts,
             vec!["/target/dir1/file3.txt", "/target/dir1/subdir1/file4.txt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_collect_remote_copy_items_multiple_files_and_directory() {
+        let (operator, _temp_dir) = create_test_operator().await;
+        let file_manager = FileManager::new(operator);
+        setup_test_files(&file_manager.operator).await.unwrap();
+
+        let items = file_manager
+            .collect_remote_copy_items(
+                &[
+                    "/file1.txt".to_string(),
+                    "/file2.txt".to_string(),
+                    "/dir1".to_string(),
+                ],
+                "/target",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(items.len(), 4);
+        let mut dsts: Vec<_> = items.iter().map(|(_, d)| d.as_str()).collect();
+        dsts.sort();
+        assert_eq!(
+            dsts,
+            vec![
+                "/target/dir1/file3.txt",
+                "/target/dir1/subdir1/file4.txt",
+                "/target/file1.txt",
+                "/target/file2.txt",
+            ]
         );
     }
 
